@@ -549,6 +549,7 @@ def evaluate_one(
         raw_result = run_answer_once(
             question["question"],
             user_scope=["employee"],
+            user_level=4,  # 评测按最高可见层级，避免文档分级影响召回
             session_id=f"eval-{question_id}",
         )
     except Exception as exc:

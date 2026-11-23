@@ -316,6 +316,7 @@ def evaluate_one(
             question["question"],
             mode=mode,
             user_scope=["employee"],
+            user_level=4,  # 评测按最高可见层级，避免文档分级影响召回
             include_archived=include_archived,
         )
     except Exception as exc:

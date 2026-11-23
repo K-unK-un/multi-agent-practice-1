@@ -9,6 +9,7 @@ from typing import Any
 
 from langchain_core.tools import tool
 
+from app.core.blackboard import document_allowed
 from app.core.logger import get_logger
 
 logger = get_logger("tools.version")
@@ -52,7 +53,10 @@ def list_versions_tool(title_keyword: str) -> str:
         logger.warning("list_versions 查询失败：keyword=%s err=%s", keyword, exc)
         return "查询制度版本失败，请稍后重试"
 
-    versions = [row for row in (rows or []) if row]
+    versions = [
+        row for row in (rows or [])
+        if row and document_allowed(_row_to_dict(row))
+    ]
     if not versions:
         return "未找到相关制度"
 

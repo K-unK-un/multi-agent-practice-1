@@ -33,6 +33,7 @@ class Document(Base):
     effective_date = Column(Date)  # 生效日期，元数据硬过滤依据
     status = Column(String(16), default="active", index=True)  # active | archived
     scope = Column(JSON, default=list)  # ["employee"] / ["manager"] 等
+    level = Column(Integer, default=4, nullable=False, index=True)  # 文档信息层级 1~4；入库默认 4
     source_path = Column(String(512))
     source_name = Column(String(255))  # 原始文件名（去掉上传随机前缀），便于展示与审计
     checksum = Column(String(64))  # 文件内容 hash，用于变更检测

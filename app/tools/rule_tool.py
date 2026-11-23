@@ -11,7 +11,7 @@ from typing import Any
 
 from langchain_core.tools import tool
 
-from app.core.blackboard import emit
+from app.core.blackboard import document_allowed, emit
 from app.core.logger import get_logger
 from app.store.mysql import get_mysql
 
@@ -155,7 +155,15 @@ def rule_table_tool(doc_id: str = "", article_no: str = "", keyword: str = "") -
         keyword: 关键词过滤（匹配条件、结论、依据原文、单位等），空字符串表示不过滤。
     """
     try:
+        docs = get_mysql().list_documents(active_only=False) or []
+        allowed_ids = {
+            str(doc.get("id"))
+            for doc in docs
+            if isinstance(doc, dict) and document_allowed(doc)
+        }
         rows = [_to_dict(row) for row in (get_mysql().get_rule_rows(doc_id or None) or [])]
+        # 规则行本身不含 level/scope，只能借助所属文档元数据过滤。
+        rows = [row for row in rows if str(row.get("doc_id") or "") in allowed_ids]
     except Exception as exc:
         logger.warning("规则表查询失败：%s", exc)
         emit("tool", tool="rule_table", hits=0, error=str(exc)[:200])

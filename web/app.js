@@ -497,7 +497,7 @@
     async function loadKbDocs() {
         els.kbTbody.replaceChildren();
         const loading = document.createElement("tr");
-        loading.innerHTML = '<td colspan="7" class="admin-empty">加载中…</td>';
+        loading.innerHTML = '<td colspan="8" class="admin-empty">加载中…</td>';
         els.kbTbody.appendChild(loading);
         try {
             const response = await fetch("/api/kb/docs?include_archived=true", { headers: authHeaders() });
@@ -518,7 +518,7 @@
         } catch (err) {
             els.kbTbody.replaceChildren();
             const failed = document.createElement("tr");
-            failed.innerHTML = '<td colspan="7" class="admin-empty">加载失败</td>';
+            failed.innerHTML = '<td colspan="8" class="admin-empty">加载失败</td>';
             els.kbTbody.appendChild(failed);
             els.kbDocStats.textContent = "";
             setKbNotice("加载文档列表失败：" + (err && err.message ? err.message : err));
@@ -528,13 +528,14 @@
     function renderKbDocs() {
         els.kbTbody.replaceChildren();
         const docs = state.kbDocs;
+        const perms = kbPermissions();
         const active = docs.filter((doc) => doc.status === "active").length;
         const clauses = docs.reduce((sum, doc) => sum + (Number(doc.clause_count) || 0), 0);
         els.kbDocStats.textContent = "共 " + docs.length + " 份 · 生效 " + active + " · 条款 " + clauses + " 条";
 
         if (!docs.length) {
             const empty = document.createElement("tr");
-            empty.innerHTML = '<td colspan="7" class="admin-empty">暂无已入库文档，上传后会自动出现在这里</td>';
+            empty.innerHTML = '<td colspan="8" class="admin-empty">暂无已入库文档，上传后会自动出现在这里</td>';
             els.kbTbody.appendChild(empty);
             return;
         }
@@ -573,6 +574,32 @@
             statusTd.appendChild(chip);
             tr.appendChild(statusTd);
 
+            // 文档信息层级：管理员可改，四级用户只读查看
+            const levelTd = document.createElement("td");
+            levelTd.className = "kb-level-cell";
+            const level = Number(doc.level) || 4;
+            if (perms.manage) {
+                const levelSelect = document.createElement("select");
+                levelSelect.className = "level-select";
+                for (let n = 1; n <= 4; n++) {
+                    const option = document.createElement("option");
+                    option.value = String(n);
+                    option.textContent = "Lv." + n;
+                    if (n === level) option.selected = true;
+                    levelSelect.appendChild(option);
+                }
+                levelSelect.addEventListener("change", () => {
+                    updateDocLevel(doc, Number(levelSelect.value));
+                });
+                levelTd.appendChild(levelSelect);
+            } else {
+                const badge = document.createElement("span");
+                badge.className = "level-badge level-" + level;
+                badge.textContent = "Lv." + level;
+                levelTd.appendChild(badge);
+            }
+            tr.appendChild(levelTd);
+
             const scopeTd = document.createElement("td");
             scopeTd.textContent = Array.isArray(doc.scope) && doc.scope.length ? doc.scope.join("、") : "全员";
             tr.appendChild(scopeTd);
@@ -587,6 +614,39 @@
 
             els.kbTbody.appendChild(tr);
         });
+    }
+
+    async function updateDocLevel(doc, level) {
+        if (!kbPermissions().manage) return;
+        setKbNotice("");
+        try {
+            const response = await fetch(
+                "/api/kb/docs/" + encodeURIComponent(doc.id) + "/level",
+                {
+                    method: "PATCH",
+                    headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                    body: JSON.stringify({ level: level }),
+                }
+            );
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string" ? payload.detail : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            const payload = await response.json();
+            doc.level = Number(payload.level || level);
+            renderKbDocs();
+            setKbNotice("已将《" + (doc.title || doc.id) + "》设为 Lv." + doc.level, true);
+        } catch (err) {
+            setKbNotice("设置文档级别失败：" + (err && err.message ? err.message : err));
+            renderKbDocs(); // 恢复下拉框显示
+        }
     }
 
     function switchKbTab(tab) {

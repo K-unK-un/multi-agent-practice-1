@@ -185,18 +185,27 @@ def build_chroma_where(
 def apply_metadata_filters(
     rows: list[dict],
     user_scope: list[str] | None,
+    user_level: int | None = None,
     include_archived: bool = False,
     today: date | str | None = None,
 ) -> list[dict]:
-    """对 MySQL 条款行做与 build_chroma_where 同源的硬过滤，保持输入顺序。
+    """对 MySQL 条款行做与 Chroma where 同源的硬过滤，保持输入顺序。
 
     - status：默认仅 active；include_archived 时仅 active/archived（与 Chroma 的
       ``$in ["active","archived"]`` 保持一致，缺失/空 status 两路都丢弃）。
     - effective_date：<= today 或为空/无法解析（视为不限）。
     - scope：与 user_scope 交集非空，或 scope 为空（全员）。
+    - level：user_level 非空时只保留 document.level <= user_level 的条款；
+      None 表示不按等级过滤（评测/管理场景）。
     """
     scopes = set(_normalize_user_scope(user_scope))
     today_str = _today_date(today).isoformat()
+    level_limit: int | None = None
+    if user_level is not None:
+        try:
+            level_limit = max(1, min(4, int(user_level)))
+        except (TypeError, ValueError):
+            level_limit = 1
     kept: list[dict] = []
 
     for raw_row in rows or []:
@@ -218,6 +227,14 @@ def apply_metadata_filters(
         row_scopes = _row_scopes(row.get("scope"))
         if row_scopes and not (row_scopes & scopes):
             continue
+
+        if level_limit is not None:
+            try:
+                row_level = int(row.get("level") or 4)
+            except (TypeError, ValueError):
+                row_level = 4
+            if row_level > level_limit:
+                continue
 
         kept.append(row)
 

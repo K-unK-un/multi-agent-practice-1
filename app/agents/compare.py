@@ -128,7 +128,11 @@ def compare_node(state: SupervisorState) -> dict:
 
     ds = DocStore()
     try:
-        with blackboard_context(ds):
+        with blackboard_context(
+            ds,
+            user_scope=state.get("user_scope"),
+            user_level=state.get("user_level"),
+        ):
             result = _graph.invoke({"messages": messages})
         result_messages = list(result.get("messages") or messages)
         ai = _last_ai_message(result_messages)

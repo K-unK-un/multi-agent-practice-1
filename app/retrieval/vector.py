@@ -42,6 +42,7 @@ class VectorRetriever:
         user_scope: list[str] | None = None,
         include_archived: bool = False,
         top_k: int | None = None,
+        user_level: int | None = None,
     ) -> list[dict]:
         query = (query or "").strip()
         if not query:
@@ -62,6 +63,13 @@ class VectorRetriever:
             logger.warning("向量召回失败（已降级为空结果）：%s", exc)
             return []
 
+        level_limit: int | None = None
+        if user_level is not None:
+            try:
+                level_limit = max(1, min(4, int(user_level)))
+            except (TypeError, ValueError):
+                level_limit = 1
+
         hits: list[dict] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -70,6 +78,15 @@ class VectorRetriever:
             # 未填写生效日期的条款视为不限，与 MySQL/BM25 路语义一致。
             if not is_effective(row.get("effective_date")):
                 continue
+            # 文档分级兜底：即使 MySQL 不可用（_apply_doc_filters 退化为向量路），
+            # 也不能把高等级文档返回给低等级用户；缺失 level 按最严格的 4 处理。
+            if level_limit is not None:
+                try:
+                    row_level = int(row.get("level") or 4)
+                except (TypeError, ValueError):
+                    row_level = 4
+                if row_level > level_limit:
+                    continue
             hit = _to_hit(row)
             if hit["doc_id"]:
                 hits.append(hit)

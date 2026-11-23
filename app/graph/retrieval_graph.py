@@ -104,12 +104,15 @@ def _apply_doc_filters(
     fused: list[dict],
     user_scope: list[str] | None,
     include_archived: bool,
+    user_level: int | None = None,
 ) -> list[dict]:
     """用 MySQL 元数据做与 Chroma where 同源的过滤，按 doc_id 集合取交集。
 
     BM25 索引不存元数据，只能拿到候选 doc_id 后回查 MySQL。MySQL 不可用 / 无对应
     元数据时，退化为只保留向量路命中：向量路已在 Chroma where 中执行过同一套过滤，
     不会越权；BM25-only 命中无法验权，直接丢弃（安全优先）。
+
+    文档分级在 MySQL 行级过滤：只保留 document.level <= user_level 的条款。
     """
     if not fused:
         return []
@@ -124,7 +127,10 @@ def _apply_doc_filters(
             doc_ids=doc_ids, include_archived=include_archived
         )
         rows = apply_metadata_filters(
-            rows or [], user_scope=user_scope, include_archived=include_archived
+            rows or [],
+            user_scope=user_scope,
+            user_level=user_level,
+            include_archived=include_archived,
         )
         allowed = {
             str(row.get("doc_id"))
@@ -149,6 +155,7 @@ def _retrieve_node(state: _GraphState) -> dict:
     if not queries:
         queries = [(state.get("question") or "").strip()]
     user_scope = state.get("user_scope") or []
+    user_level = int(state.get("user_level") or 1)
     include_archived = bool(state.get("include_archived"))
 
     merged: dict[str, dict] = {
@@ -165,7 +172,10 @@ def _retrieve_node(state: _GraphState) -> dict:
         bm25_hits: list[dict] = []
         try:
             vector_hits = get_vector_retriever().search(
-                query, user_scope=user_scope, include_archived=include_archived
+                query,
+                user_scope=user_scope,
+                include_archived=include_archived,
+                user_level=user_level,
             )
         except Exception as exc:
             logger.warning("向量召回异常（已跳过该路）：%s", exc)
@@ -175,7 +185,10 @@ def _retrieve_node(state: _GraphState) -> dict:
             logger.warning("BM25 召回异常（已跳过该路）：%s", exc)
 
         fused = _apply_doc_filters(
-            rrf_fuse(vector_hits, bm25_hits), user_scope, include_archived
+            rrf_fuse(vector_hits, bm25_hits),
+            user_scope,
+            include_archived,
+            user_level,
         )
 
         for hit in fused:
@@ -355,6 +368,7 @@ def invoke_retrieval(
     question: str,
     mode: str = "auto",
     user_scope: list[str] | None = None,
+    user_level: int | None = 1,
     include_archived: bool | None = None,
 ) -> dict:
     """运行检索子图。
@@ -363,6 +377,7 @@ def invoke_retrieval(
         question: 用户原始问题（精排与覆盖度评估都面向它）。
         mode: "auto"（默认只查现行版本）| "compare"（允许 archived 旧版本）。
         user_scope: 用户可见范围；None/空时由 filters 默认收窄为 ["employee"]。
+        user_level: 用户信息层级 1~4；只返回 level <= user_level 的文档。
         include_archived: 默认 (mode == "compare")。
 
     Returns:
@@ -376,6 +391,7 @@ def invoke_retrieval(
         "question": question,
         "mode": mode,
         "user_scope": list(user_scope) if user_scope else [],
+        "user_level": int(user_level or 1),
         "include_archived": bool(include_archived),
         "queries": [],
         "candidates": [],

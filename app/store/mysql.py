@@ -55,6 +55,7 @@ _DOC_FIELDS = (
     "effective_date",
     "status",
     "scope",
+    "level",
     "source_path",
     "source_name",
     "checksum",
@@ -199,6 +200,7 @@ def _merge_clause_doc(clause: Clause, document: Document) -> dict:
         "effective_date",
         "status",
         "scope",
+        "level",
         "source_path",
         "checksum",
     ):
@@ -320,6 +322,7 @@ class MySQLStore:
             "documents": {
                 "source_name": "VARCHAR(255) NULL",
                 "content_fingerprint": "VARCHAR(64) NULL",
+                "level": "INTEGER NOT NULL DEFAULT 4",
             },
         }
         for table, columns in additions.items():
@@ -381,6 +384,17 @@ class MySQLStore:
                 return
             entity.status = "archived"
             entity.updated_at = _now()
+
+    def update_document_level(self, doc_id: str, level: int) -> dict | None:
+        """管理员设置文档信息层级（1~4）。返回更新后的文档，不存在返回 None。"""
+        with self._session_scope() as session:
+            entity = session.get(Document, str(doc_id))
+            if entity is None:
+                return None
+            entity.level = int(level)
+            entity.updated_at = _now()
+            session.flush()
+            return _document_to_dict(entity)
 
     def list_documents(self, active_only: bool = True) -> list[dict]:
         """列出文档；active_only=False 时包含 archived。"""

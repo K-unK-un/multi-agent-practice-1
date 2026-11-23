@@ -158,6 +158,7 @@ def build_doc_meta(file_path: str, scope: list[str]) -> dict:
         "effective_date": effective_date,
         "status": "active",
         "scope": list(scope),
+        "level": 4,  # 文档信息层级：入库默认 4，管理员可在前端下调
         "source_path": str(path.resolve()),
         "source_name": _source_name(file_path),
         "checksum": checksum,
@@ -404,6 +405,7 @@ def _index_children(
                 "status": status,
                 "effective_date": effective_date_str,
                 "scope": scope_value,
+                "level": int(doc_meta.get("level") or 4),
                 # 入库审计信息（不影响检索过滤，仅供追溯与判重）
                 "version": str(doc_meta.get("version") or ""),
                 "source_name": str(doc_meta.get("source_name") or ""),
@@ -610,6 +612,14 @@ def run_ingest(
         except Exception as exc:
             warnings.append(f"[{name}] 查询既有文档失败: {exc}")
 
+        # 同一 doc_id 重新入库/重建索引时保留管理员已设置的文档级别；
+        # 新文档/新版本仍按默认 4 级入库。
+        if existing is not None:
+            try:
+                meta["level"] = int(existing.get("level") or 4)
+            except (TypeError, ValueError):
+                meta["level"] = 4
+
         if meta["content_fingerprint"]:
             try:
                 duplicates = mysql.find_documents_by_fingerprint(
@@ -635,6 +645,7 @@ def run_ingest(
             "effective_date": meta["effective_date"],
             "status": "archived" if incoming_is_older else "active",
             "scope": meta["scope"],
+            "level": int(meta.get("level") or 4),
             "source_path": meta["source_path"],
             "source_name": meta["source_name"],
             "checksum": meta["checksum"],

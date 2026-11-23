@@ -19,6 +19,7 @@ from typing import Any
 
 import aiofiles
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.core.logger import get_logger
@@ -31,6 +32,7 @@ from app.ingest.pipeline import (
     run_ingest,
     update_task,
 )
+from app.store.chroma import get_chroma
 from app.store.mysql import get_mysql
 
 logger = get_logger("api.kb")
@@ -78,6 +80,34 @@ def _source_name(source_path: Any) -> str:
         return ""
     name = Path(str(source_path)).name
     return _UPLOAD_PREFIX_RE.sub("", name)
+
+
+def _update_vector_level(doc_id: str, level: int) -> None:
+    """同步 Chroma 子块 metadata 的 level；失败只告警，MySQL 仍是权威来源。"""
+    try:
+        collection = get_chroma().get_or_create_collection()
+        getter = getattr(collection, "get", None)
+        updater = getattr(collection, "update", None)
+        if not (callable(getter) and callable(updater)):
+            return
+        existing = getter(where={"doc_id": str(doc_id)}, include=["metadatas"])
+        ids = (existing or {}).get("ids") or []
+        metadatas = (existing or {}).get("metadatas") or []
+        if not ids:
+            return
+        updated: list[dict] = []
+        for index, _ in enumerate(ids):
+            meta = dict(metadatas[index] or {}) if index < len(metadatas) else {}
+            meta["doc_id"] = str(doc_id)
+            meta["level"] = int(level)
+            updated.append(meta)
+        updater(ids=ids, metadatas=updated)
+        logger.info("同步向量文档级别 %s 条: doc_id=%s level=%s", len(ids), doc_id, level)
+    except Exception:
+        logger.warning(
+            "同步向量文档级别失败 doc_id=%s level=%s（MySQL 已更新）",
+            doc_id, level, exc_info=True,
+        )
 
 
 def _ingest_worker(task_id: str, path: str, operator: dict[str, Any]) -> None:
@@ -295,6 +325,7 @@ def list_documents(
                 "effective_date": str(effective_date) if effective_date is not None else None,
                 "status": _field(row, "status") or "active",
                 "scope": list(_field(row, "scope") or []),
+                "level": int(_field(row, "level") or 4),
                 "clause_count": int(_field(row, "clause_count") or 0),
                 # 新入库会写 source_name；历史数据回退到从 source_path 推导
                 "source_name": _field(row, "source_name")
@@ -305,6 +336,40 @@ def list_documents(
             }
         )
     return documents
+
+
+class DocLevelUpdate(BaseModel):
+    level: int = Field(ge=1, le=4, description="文档信息层级 1~4")
+
+
+@router.patch("/docs/{doc_id}/level")
+def update_document_level(
+    doc_id: str,
+    body: DocLevelUpdate,
+    admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    """管理员设置文档信息层级。仅管理员可用；入库默认级别为 4。"""
+    try:
+        updated = get_mysql().update_document_level(doc_id, body.level)
+    except Exception:
+        logger.exception("更新文档级别失败 doc_id=%s", doc_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="更新文档级别失败",
+        )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+
+    _update_vector_level(doc_id, body.level)
+    logger.info(
+        "管理员 %s 将文档 %s 级别设为 %s",
+        admin.get("username"), doc_id, body.level,
+    )
+    return {
+        "ok": True,
+        "doc_id": doc_id,
+        "level": int(updated.get("level") or body.level),
+    }
 
 
 @router.get("/ingest-records")

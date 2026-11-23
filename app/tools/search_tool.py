@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from langchain_core.tools import tool
 
-from app.core.blackboard import emit, record_evidence
+from app.core.blackboard import emit, get_retrieval_permissions, record_evidence
 from app.graph.retrieval_graph import invoke_retrieval
 
 
@@ -27,10 +27,15 @@ def search_tool(query: str, mode: str = "auto") -> str:
         query: 检索问题（可口语化，内部会做查询改写与双路召回）。
         mode: "auto" 只检索现行有效版本；"compare" 允许检索已归档旧版本（跨版本对比时使用）。
     """
-    # 黑板（DocStore）只保存证据与 trace，不携带 user_scope；此处不传，
-    # 由 retrieval.filters 默认收窄为 ["employee"]（最小权限）。若未来需要按登录用户
-    # scope 检索，可通过 contextvar 或工具闭包注入，而不是修改黑板结构。
-    result = invoke_retrieval(query, mode=mode)
+    # 当前请求的 scope / level 由专家节点通过 blackboard_context 注入 contextvar；
+    # 这里显式传给检索子图，保证向量/BM25 两路都按用户可见范围过滤。
+    user_scope, user_level = get_retrieval_permissions()
+    result = invoke_retrieval(
+        query,
+        mode=mode,
+        user_scope=user_scope,
+        user_level=user_level,
+    )
     contexts = result.get("contexts") or []
 
     if contexts:

@@ -1672,6 +1672,14 @@ textarea {
     min-width: 180px;
 }
 
+.kb-level-cell {
+    white-space: nowrap;
+}
+
+.kb-level-cell .level-select {
+    min-width: 68px;
+}
+
 .kb-doc-title {
     display: block;
     color: #344054;

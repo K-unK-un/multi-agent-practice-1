@@ -8,7 +8,7 @@ from typing import Any
 
 from langchain_core.tools import tool
 
-from app.core.blackboard import record_evidence
+from app.core.blackboard import document_allowed, record_evidence
 from app.core.logger import get_logger
 
 logger = get_logger("tools.clause")
@@ -53,6 +53,9 @@ def get_clause_tool(
         return _NOT_FOUND
 
     data = _row_to_dict(row)
+    # 防御性校验：即使知道 doc_id，也不能绕过文档分级/scope。
+    if not document_allowed(data):
+        return _NOT_FOUND
     text = str(data.get("content") or data.get("text") or "")
     if not text:
         return _NOT_FOUND
