@@ -30,6 +30,7 @@ from app.api import auth as auth_api
 from app.api import chat as chat_api
 from app.api import feedback as feedback_api
 from app.api import kb as kb_api
+from app.api import skills as skills_api
 from app.core.config import settings
 from app.core.logger import get_logger
 from app.store.chroma import get_chroma
@@ -226,6 +227,7 @@ def create_app() -> FastAPI:
     app.include_router(chat_api.router, prefix="/api")
     app.include_router(kb_api.router, prefix="/api")
     app.include_router(feedback_api.router, prefix="/api")
+    app.include_router(skills_api.router, prefix="/api")
     app.include_router(admin_api.router, prefix="/api")
 
     @app.on_event("startup")

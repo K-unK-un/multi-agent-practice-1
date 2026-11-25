@@ -74,6 +74,16 @@
         adminRefresh: $("adminRefresh"),
         adminTbody: $("adminTbody"),
         adminError: $("adminError"),
+        skillsBtn: $("skillsBtn"),
+        skillsOverlay: $("skillsOverlay"),
+        skillsClose: $("skillsClose"),
+        skillsRefresh: $("skillsRefresh"),
+        skillsUploadArea: $("skillsUploadArea"),
+        skillsFileInput: $("skillsFileInput"),
+        skillsError: $("skillsError"),
+        skillsTbody: $("skillsTbody"),
+        skillsSub: $("skillsSub"),
+        skillsHint: $("skillsHint"),
         kbBtn: $("kbBtn"),
         kbOverlay: $("kbOverlay"),
         kbClose: $("kbClose"),
@@ -114,6 +124,8 @@
         kbTasks: [],
         kbRecords: [],
         kbTab: "docs",
+        skills: [],
+        skillsCanManage: false,
     };
 
     // ---------------------------------------------------------------- 会话
@@ -206,6 +218,7 @@
             els.levelBadge.textContent = "";
             els.adminBtn.classList.add("hidden");
             els.kbBtn.classList.add("hidden");
+            els.skillsBtn.classList.add("hidden");
             return;
         }
         const user = auth.user;
@@ -225,7 +238,12 @@
         const perms = kbPermissions();
         els.kbBtn.classList.toggle("hidden", !perms.view);
         els.kbBtn.textContent = perms.manage ? "文档入库" : "知识库文档";
-        if (!perms.view) els.kbOverlay.classList.add("hidden");
+        els.skillsBtn.classList.toggle("hidden", !perms.view);
+        els.skillsBtn.textContent = perms.manage ? "技能管理" : "技能中心";
+        if (!perms.view) {
+            els.kbOverlay.classList.add("hidden");
+            els.skillsOverlay.classList.add("hidden");
+        }
     }
 
     function logout() {
@@ -235,6 +253,7 @@
         });
         state.kbTasks = [];
         els.kbOverlay.classList.add("hidden");
+        els.skillsOverlay.classList.add("hidden");
         els.adminOverlay.classList.add("hidden");
         hideAuth();
         showAuth();
@@ -456,6 +475,226 @@
     function openAdmin() {
         els.adminOverlay.classList.remove("hidden");
         loadAdminUsers();
+    }
+
+    // ---------------------------------------------------------------- 技能中心
+
+    function setSkillsNotice(text, success) {
+        els.skillsError.textContent = text || "";
+        els.skillsError.classList.toggle("hidden", !text);
+        els.skillsError.classList.toggle("admin-success", !!success);
+    }
+
+    function openSkills() {
+        const perms = kbPermissions();
+        if (!perms.view) return;
+        els.skillsOverlay.classList.remove("hidden");
+        els.skillsUploadArea.classList.toggle("hidden", !perms.manage);
+        els.skillsSub.textContent = perms.manage
+            ? "管理员可上传或删除 SKILL.md，上传后立即加载。"
+            : "您当前为四级用户，可查看技能列表；上传与删除仅管理员可操作。";
+        els.skillsHint.textContent = perms.manage
+            ? "技能文件放在 skills/<name>/SKILL.md；删除会软删除到 skills/.trash/。"
+            : "四级用户只读；其他用户不可见。";
+        setSkillsNotice("");
+        loadSkills();
+    }
+
+    async function loadSkills() {
+        els.skillsTbody.replaceChildren();
+        const loading = document.createElement("tr");
+        loading.innerHTML = '<td colspan="7" class="admin-empty">加载中…</td>';
+        els.skillsTbody.appendChild(loading);
+        try {
+            const response = await fetch("/api/skills", { headers: authHeaders() });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string" ? payload.detail : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            const payload = await response.json();
+            state.skills = Array.isArray(payload.skills) ? payload.skills : [];
+            state.skillsCanManage = !!payload.can_manage;
+            const errors = Array.isArray(payload.errors) ? payload.errors : [];
+            renderSkills();
+            if (errors.length) {
+                setSkillsNotice(
+                    "有 " + errors.length + " 个技能文件加载失败：" +
+                    errors.slice(0, 3).map((item) => item.path + "（" + item.error + "）").join("；"),
+                    false
+                );
+            }
+        } catch (err) {
+            els.skillsTbody.replaceChildren();
+            const failed = document.createElement("tr");
+            failed.innerHTML = '<td colspan="7" class="admin-empty">加载失败</td>';
+            els.skillsTbody.appendChild(failed);
+            setSkillsNotice("加载技能列表失败：" + (err && err.message ? err.message : err));
+        }
+    }
+
+    function renderSkills() {
+        els.skillsTbody.replaceChildren();
+        if (!state.skills.length) {
+            const empty = document.createElement("tr");
+            empty.innerHTML = '<td colspan="7" class="admin-empty">暂无技能，管理员可上传 SKILL.md</td>';
+            els.skillsTbody.appendChild(empty);
+            return;
+        }
+
+        state.skills.forEach((skill) => {
+            const tr = document.createElement("tr");
+            if (skill.enabled === false) tr.classList.add("row-disabled");
+
+            const nameTd = document.createElement("td");
+            nameTd.className = "skills-name-cell";
+            const name = document.createElement("span");
+            name.className = "skills-name";
+            name.textContent = skill.name;
+            nameTd.appendChild(name);
+            if (skill.admin_only) {
+                const tag = document.createElement("span");
+                tag.className = "skill-tag";
+                tag.textContent = "管理员专用";
+                nameTd.appendChild(tag);
+            }
+            tr.appendChild(nameTd);
+
+            const descTd = document.createElement("td");
+            descTd.className = "skills-desc";
+            descTd.textContent = skill.description || "—";
+            tr.appendChild(descTd);
+
+            const versionTd = document.createElement("td");
+            versionTd.textContent = skill.version || "—";
+            tr.appendChild(versionTd);
+
+            const statusTd = document.createElement("td");
+            const status = document.createElement("span");
+            status.className = "skill-status " + (skill.enabled === false ? "off" : "on");
+            status.textContent = skill.enabled === false ? "停用" : "启用";
+            statusTd.appendChild(status);
+            tr.appendChild(statusTd);
+
+            const levelTd = document.createElement("td");
+            levelTd.textContent = "Lv." + (Number(skill.min_level) || 1);
+            tr.appendChild(levelTd);
+
+            const toolsTd = document.createElement("td");
+            toolsTd.className = "skills-tools";
+            const tools = Array.isArray(skill.allowed_tools) ? skill.allowed_tools : [];
+            toolsTd.textContent = tools.length ? tools.join("、") : "—";
+            if (tools.length) toolsTd.title = tools.join("、");
+            tr.appendChild(toolsTd);
+
+            const opTd = document.createElement("td");
+            if (state.skillsCanManage) {
+                const viewBtn = document.createElement("button");
+                viewBtn.type = "button";
+                viewBtn.className = "admin-op";
+                viewBtn.textContent = "查看";
+                viewBtn.addEventListener("click", () => openSkillDetail(skill));
+                opTd.appendChild(viewBtn);
+
+                const delBtn = document.createElement("button");
+                delBtn.type = "button";
+                delBtn.className = "admin-op skill-delete";
+                delBtn.textContent = "删除";
+                delBtn.addEventListener("click", () => deleteSkill(skill));
+                opTd.appendChild(delBtn);
+            } else {
+                const readonly = document.createElement("span");
+                readonly.className = "admin-self-tag";
+                readonly.textContent = "只读";
+                opTd.appendChild(readonly);
+            }
+            tr.appendChild(opTd);
+
+            els.skillsTbody.appendChild(tr);
+        });
+    }
+
+    function openSkillDetail(skill) {
+        els.modalTitle.textContent = "技能：" + skill.name;
+        const parts = ["v" + (skill.version || "—")];
+        parts.push(skill.admin_only ? "管理员专用" : "Lv." + (Number(skill.min_level) || 1) + "+");
+        parts.push("工具：" + (Array.isArray(skill.allowed_tools) && skill.allowed_tools.length
+            ? skill.allowed_tools.join("、")
+            : "—"));
+        els.modalMeta.textContent = parts.join(" · ");
+        els.modalBody.textContent = skill.instructions || "（该技能没有正文）";
+        els.modalOverlay.classList.remove("hidden");
+        els.modalClose.focus();
+    }
+
+    async function uploadSkillFile(file) {
+        if (!file) return;
+        if (!String(file.name || "").toLowerCase().endsWith(".md")) {
+            setSkillsNotice("技能文件必须是 .md（例如 SKILL.md）");
+            return;
+        }
+        const form = new FormData();
+        form.append("file", file, file.name);
+        try {
+            const response = await fetch("/api/skills/upload", {
+                method: "POST",
+                headers: authHeaders(),
+                body: form,
+            });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string" ? payload.detail : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            const payload = await response.json();
+            setSkillsNotice(
+                "已上传技能「" + (payload.skill && payload.skill.name ? payload.skill.name : file.name) + "」",
+                true
+            );
+            els.skillsFileInput.value = "";
+            await loadSkills();
+        } catch (err) {
+            setSkillsNotice("上传技能失败：" + (err && err.message ? err.message : err));
+            els.skillsFileInput.value = "";
+        }
+    }
+
+    async function deleteSkill(skill) {
+        if (!state.skillsCanManage) return;
+        if (!window.confirm("确定删除技能「" + skill.name + "」吗？文件会软删除到 skills/.trash/。")) {
+            return;
+        }
+        try {
+            const response = await fetch("/api/skills/" + encodeURIComponent(skill.name), {
+                method: "DELETE",
+                headers: authHeaders(),
+            });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) detail = payload.detail;
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            setSkillsNotice("已删除技能「" + skill.name + "」", true);
+            await loadSkills();
+        } catch (err) {
+            setSkillsNotice("删除技能失败：" + (err && err.message ? err.message : err));
+        }
     }
 
     // ---------------------------------------------------------------- 文档入库
@@ -1832,6 +2071,15 @@
     });
     els.adminRefresh.addEventListener("click", loadAdminUsers);
 
+    // 技能中心
+    els.skillsBtn.addEventListener("click", openSkills);
+    els.skillsClose.addEventListener("click", () => els.skillsOverlay.classList.add("hidden"));
+    els.skillsOverlay.addEventListener("click", (event) => {
+        if (event.target === els.skillsOverlay) els.skillsOverlay.classList.add("hidden");
+    });
+    els.skillsRefresh.addEventListener("click", loadSkills);
+    els.skillsFileInput.addEventListener("change", () => uploadSkillFile(els.skillsFileInput.files[0]));
+
     // 文档入库面板
     els.kbBtn.addEventListener("click", openKb);
     els.kbClose.addEventListener("click", () => els.kbOverlay.classList.add("hidden"));
@@ -1886,6 +2134,7 @@
         if (!els.modalOverlay.classList.contains("hidden")) closeModal();
         if (!els.adminOverlay.classList.contains("hidden")) els.adminOverlay.classList.add("hidden");
         if (!els.kbOverlay.classList.contains("hidden")) els.kbOverlay.classList.add("hidden");
+        if (!els.skillsOverlay.classList.contains("hidden")) els.skillsOverlay.classList.add("hidden");
     });
 
     // ---------------------------------------------------------------- 启动

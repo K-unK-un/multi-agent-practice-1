@@ -17,6 +17,7 @@
 - **前端文档入库**：管理员可在页面直接上传 PDF / DOCX / MD / TXT，自动解析、切分并写入 MySQL + Chroma + BM25；每次入库写入台账（doc_id / 来源文件 / 操作人 / 时间 / 动作），并用文件 checksum + 正文指纹识别重复与内容变更；面板实时显示任务、文档列表与入库记录（4 级用户只读可见）
 - **轻量交互**：寒暄 / 感谢 / 告别等纯闲聊直接短回复；天气、时间、新闻、娱乐、编程、数学等非制度问题也直接说明能力边界，不触发检索；只有包含制度关键词或需要制度依据的问题才走检索。最终答案默认控制在 150~500 字，专家中间稿不再流式显示
 - **文档分级**：入库文档默认 Lv.4；管理员可在「文档入库」列表里把文档调整为 Lv.1~4。检索按「用户等级 >= 文档等级」过滤，Lv.4 文档只有管理员 / Lv.4 用户能检索到
+- **产品技能**：`skills/<name>/SKILL.md` 直接加载；管理员和 Lv.4 可查看技能列表，管理员可上传 / 软删除，Lv.4 只读；其他用户不可见。内置报销合规、版本变更影响、新员工制度速览 3 个技能
 
 ## 系统框架
 
@@ -178,7 +179,20 @@ curl http://localhost:8000/health
 
 健康检查覆盖五项依赖：MySQL、Redis、Chroma、Ollama embedding、BM25 索引文件。任一项不可用时问答链路会在检索阶段降级，须全部正常后再进行功能验证。
 
-### 8. 性能调优（可选）
+### 8. 产品技能（可选）
+
+技能通过 `skills/<name>/SKILL.md` 文件定义（YAML frontmatter + Markdown 指令），后端启动时自动加载。
+
+- 内置技能：
+  - `expense_compliance`：报销 / 差旅合规检查
+  - `policy_change_impact`：制度版本变更影响分析（管理员专用）
+  - `onboarding_brief`：新员工制度速览
+- 管理员登录后点「技能管理」：查看技能正文、上传 `SKILL.md`、删除技能（软删除到 `skills/.trash/`）。
+- Lv.4 用户点「技能中心」只读查看技能列表。
+- Lv.1~3 用户看不到入口，API 返回 403。
+- 格式与允许的工具见 `skills/README.md`；技能文件必须是 UTF-8，`name` 全局唯一。
+
+### 9. 性能调优（可选）
 
 - **精排上 GPU**：安装 CUDA 版 PyTorch 后设置 `RERANKER_DEVICE=cuda`、`RERANKER_FP16=true`、`RERANKER_BATCH_SIZE=16`。CUDA 不可用时 `reranker.py` 会自动回退 CPU，不会导致精排崩溃。
 - **启动预热**：`WARMUP_MODELS=true`（默认），服务启动后后台加载 embedding 与 reranker，首个问答不再承担模型加载时间。
@@ -191,8 +205,9 @@ curl http://localhost:8000/health
 ```
 policymind/
 ├── app/
-│   ├── api/            # chat（SSE）/ kb / feedback
+│   ├── api/            # chat（SSE）/ kb / skills / feedback
 │   ├── agents/         # supervisor / policy_qa / compare / eligibility / critic
+│   ├── skills/         # 产品技能加载与管理
 │   ├── graph/          # 顶层图、检索子图、状态定义
 │   ├── retrieval/      # 向量、BM25、融合、精排
 │   ├── ingest/         # 解析、清洗、切分、规则表抽取、建库流水线
@@ -201,6 +216,7 @@ policymind/
 │   └── core/           # 配置、日志、鉴权、指标
 ├── scripts/            # 建库与评估脚本
 ├── eval/               # 测试集与报告
+├── skills/             # 产品技能 SKILL.md
 ├── web/                # 前端静态页
 ├── data/               # 原始制度文档（不入库）
 ├── docker-compose.yml

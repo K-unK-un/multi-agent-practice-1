@@ -55,6 +55,7 @@
             <div class="header-right">
                 <span class="status-pill">多 Agent · RAG</span>
                 <div class="user-area" id="userArea">
+                    <button type="button" class="admin-btn hidden" id="skillsBtn">技能中心</button>
                     <button type="button" class="admin-btn hidden" id="kbBtn">文档入库</button>
                     <button type="button" class="admin-btn hidden" id="adminBtn">用户管理</button>
                     <span class="level-badge" id="levelBadge" title="信息层级">Lv.1</span>
@@ -296,6 +297,46 @@
         </section>
 
         <p class="admin-hint" id="kbHint">管理员可上传文档与重建索引；四级用户仅可查看。</p>
+    </div>
+</div>
+
+<!-- 技能中心：管理员可上传/删除，Lv.4 只读；其他用户不可见 -->
+<div class="modal-overlay hidden" id="skillsOverlay">
+    <div class="modal admin-modal skills-modal" role="dialog" aria-modal="true" aria-labelledby="skillsTitle">
+        <button type="button" class="modal-close" id="skillsClose" aria-label="关闭">×</button>
+        <div class="admin-head">
+            <div>
+                <h3 id="skillsTitle">技能中心</h3>
+                <p class="admin-sub" id="skillsSub">管理员与四级用户可查看；管理员可上传或删除 SKILL.md。</p>
+            </div>
+            <button type="button" class="admin-refresh" id="skillsRefresh">刷新</button>
+        </div>
+
+        <section class="skills-upload hidden" id="skillsUploadArea">
+            <label class="skills-file-label" for="skillsFileInput">
+                <input type="file" id="skillsFileInput" accept=".md" hidden>
+                <span class="skills-file-title">上传 SKILL.md</span>
+                <span class="skills-file-hint">文件需包含 YAML frontmatter（name / description）</span>
+            </label>
+        </section>
+
+        <div class="admin-error hidden" id="skillsError"></div>
+
+        <div class="admin-table-wrap skills-table-wrap">
+            <table class="admin-table skills-table">
+                <thead>
+                <tr>
+                    <th>名称</th><th>描述</th><th>版本</th><th>状态</th>
+                    <th>最低等级</th><th>工具</th><th>操作</th>
+                </tr>
+                </thead>
+                <tbody id="skillsTbody">
+                <tr><td colspan="7" class="admin-empty">加载中…</td></tr>
+                </tbody>
+            </table>
+        </div>
+
+        <p class="admin-hint" id="skillsHint">四级用户只读；其他用户不可见。技能文件放在 skills/&lt;name&gt;/SKILL.md。</p>
     </div>
 </div>
 

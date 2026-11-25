@@ -101,6 +101,9 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:8000"]
     auth_enabled: bool = True
     upload_dir: str = "data/uploads"
+    # 产品技能目录：放入 skills/<name>/SKILL.md 即可被后端加载
+    skills_dir: str = "skills"
+    max_skill_mb: int = 1
     # 直接运行 app/main.py 时是否自动打开浏览器（uvicorn 命令启动时不生效）
     auto_open_browser: bool = True
     # 启动时后台预热 reranker，避免第一个请求承担模型加载时间

@@ -880,6 +880,11 @@ textarea {
     backdrop-filter: blur(4px);
 }
 
+/* 条款/技能详情弹窗需要盖在管理员、知识库、技能面板之上 */
+#modalOverlay {
+    z-index: 160;
+}
+
 .modal {
     position: relative;
     width: min(600px, 100%);
@@ -1804,6 +1809,115 @@ textarea {
 .kb-action-other {
     color: #475467;
     background: #eef2f6;
+}
+
+/* ================================================================
+   技能中心
+   ================================================================ */
+.skills-modal {
+    width: min(920px, calc(100vw - 48px));
+}
+
+.skills-upload {
+    margin-bottom: 12px;
+}
+
+.skills-file-label {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 14px 16px;
+    border: 1.5px dashed #c7d2e5;
+    border-radius: 12px;
+    background: #f8faff;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.skills-file-label:hover {
+    border-color: #4f6ef7;
+    background: #eef1ff;
+}
+
+.skills-file-title {
+    color: #344054;
+    font-size: 13.5px;
+    font-weight: 600;
+}
+
+.skills-file-hint {
+    color: #98a2b3;
+    font-size: 12px;
+}
+
+.skills-table-wrap {
+    min-height: 220px;
+    max-height: 48vh;
+}
+
+.skills-table td {
+    white-space: normal;
+}
+
+.skills-name-cell {
+    min-width: 150px;
+}
+
+.skills-name {
+    display: block;
+    color: #344054;
+    font-weight: 600;
+    word-break: break-all;
+}
+
+.skill-tag {
+    display: inline-block;
+    margin-top: 3px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    color: #b45309;
+    background: #fef3c7;
+    font-size: 10.5px;
+    font-weight: 600;
+}
+
+.skills-desc {
+    min-width: 220px;
+    color: #475467;
+    font-size: 12.5px;
+    line-height: 1.5;
+}
+
+.skills-tools {
+    max-width: 200px;
+    color: #667085;
+    font-size: 11.5px;
+}
+
+.skill-status {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.skill-status.on {
+    color: #027a48;
+    background: #ecfdf3;
+}
+
+.skill-status.off {
+    color: #667085;
+    background: #f2f4f7;
+}
+
+.skill-delete:hover {
+    border-color: #fecdca;
+    color: #b42318;
+    background: #fef3f2;
 }
 
 /* 窄屏：用户栏收窄 */
