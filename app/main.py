@@ -20,9 +20,9 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import admin as admin_api
@@ -30,9 +30,11 @@ from app.api import auth as auth_api
 from app.api import chat as chat_api
 from app.api import feedback as feedback_api
 from app.api import kb as kb_api
+from app.api import llm_config as llm_config_api
 from app.api import skills as skills_api
 from app.core.config import settings
 from app.core.logger import get_logger
+from app.core.middleware import RequestContextMiddleware
 from app.store.chroma import get_chroma
 from app.store.mysql import get_mysql
 from app.store.redis import get_redis
@@ -221,13 +223,28 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origins or ["*"],
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
+    # 后添加的中间件在外层：RequestContext 需要覆盖 CORS 与业务响应。
+    app.add_middleware(RequestContextMiddleware)
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        """未处理异常：traceback 已由中间件写入 error.log，这里返回可追踪的 JSON。"""
+        request_id = str(getattr(request.state, "request_id", "") or "")
+        headers = {"X-Request-ID": request_id} if request_id else None
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "服务器内部错误，请稍后重试", "request_id": request_id},
+            headers=headers,
+        )
 
     app.include_router(auth_api.router, prefix="/api")
     app.include_router(chat_api.router, prefix="/api")
     app.include_router(kb_api.router, prefix="/api")
     app.include_router(feedback_api.router, prefix="/api")
     app.include_router(skills_api.router, prefix="/api")
+    app.include_router(llm_config_api.router, prefix="/api")
     app.include_router(admin_api.router, prefix="/api")
 
     @app.on_event("startup")

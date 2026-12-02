@@ -19,7 +19,8 @@ class Settings(BaseSettings):
     api_port: int = 8000
 
     # ---------------- 大模型：DeepSeek（OpenAI 兼容）----------------
-    deepseek_api_key: str = ""
+    # API Key 由用户在页面「模型配置」按用户配置，服务端加密保存；
+    # 不再从环境变量读取，避免一套共享 Key 无法区分使用者。
     deepseek_base_url: str = "https://api.deepseek.com"
     llm_model_main: str = "deepseek-flash"
     llm_model_expert: str = "deepseek-v4-pro"
@@ -95,6 +96,9 @@ class Settings(BaseSettings):
 
     # ---------------- 安全与服务 ----------------
     jwt_secret: str = "dev-secret-change-me"
+    # 可选：加密用户 DeepSeek Key 的主密钥；留空则从 JWT_SECRET 派生。
+    # 更换后已保存的用户 Key 无法解密，需要在页面上重新填写。
+    secrets_key: str = ""
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
     max_upload_mb: int = 50

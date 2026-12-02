@@ -53,8 +53,40 @@
         modalOverlay: $("modalOverlay"),
         modalTitle: $("modalTitle"),
         modalMeta: $("modalMeta"),
+        modalActions: $("modalActions"),
         modalBody: $("modalBody"),
         modalClose: $("modalClose"),
+        docOverlay: $("docOverlay"),
+        docTitle: $("docTitle"),
+        docMeta: $("docMeta"),
+        docActions: $("docActions"),
+        docNotice: $("docNotice"),
+        docBody: $("docBody"),
+        docClose: $("docClose"),
+        llmBtn: $("llmBtn"),
+        llmOverlay: $("llmOverlay"),
+        llmClose: $("llmClose"),
+        llmMeta: $("llmMeta"),
+        llmStatus: $("llmStatus"),
+        llmKeyInput: $("llmKeyInput"),
+        llmHint: $("llmHint"),
+        llmError: $("llmError"),
+        llmSave: $("llmSave"),
+        llmTest: $("llmTest"),
+        llmClear: $("llmClear"),
+        modelHint: $("modelHint"),
+        logsBtn: $("logsBtn"),
+        logsOverlay: $("logsOverlay"),
+        logsClose: $("logsClose"),
+        logsState: $("logsState"),
+        logsLevel: $("logsLevel"),
+        logsKeyword: $("logsKeyword"),
+        logsLines: $("logsLines"),
+        logsAuto: $("logsAuto"),
+        logsRefresh: $("logsRefresh"),
+        logsMeta: $("logsMeta"),
+        logsBody: $("logsBody"),
+        toast: $("toast"),
         authOverlay: $("authOverlay"),
         authForm: $("authForm"),
         authUsername: $("authUsername"),
@@ -126,6 +158,15 @@
         kbTab: "docs",
         skills: [],
         skillsCanManage: false,
+        docRequest: 0,
+        toastTimer: null,
+        llmStatus: null,
+        requestId: "",
+        logs: {
+            file: "app",
+            timer: null,
+            loading: false,
+        },
     };
 
     // ---------------------------------------------------------------- 会话
@@ -219,6 +260,9 @@
             els.adminBtn.classList.add("hidden");
             els.kbBtn.classList.add("hidden");
             els.skillsBtn.classList.add("hidden");
+            els.llmBtn.classList.add("hidden");
+            els.logsBtn.classList.add("hidden");
+            if (els.modelHint) els.modelHint.classList.add("hidden");
             return;
         }
         const user = auth.user;
@@ -234,6 +278,10 @@
         els.levelBadge.title = info.title + (user.role === "admin" ? " · 管理员" : "");
 
         els.adminBtn.classList.toggle("hidden", user.role !== "admin");
+        els.logsBtn.classList.toggle("hidden", user.role !== "admin");
+        if (user.role !== "admin") closeLogs();
+        els.llmBtn.classList.remove("hidden");
+        renderLlmBadge();
 
         const perms = kbPermissions();
         els.kbBtn.classList.toggle("hidden", !perms.view);
@@ -246,8 +294,334 @@
         }
     }
 
+    // ---------------------------------------------------------------- 模型配置
+
+    function renderLlmBadge() {
+        if (!els.llmBtn) return;
+        const loggedIn = !!(state.auth && state.auth.user);
+        if (!loggedIn) {
+            els.llmBtn.classList.add("hidden");
+            if (els.modelHint) els.modelHint.classList.add("hidden");
+            return;
+        }
+        const configured = !!(state.llmStatus && state.llmStatus.configured);
+        els.llmBtn.classList.remove("hidden");
+        els.llmBtn.textContent = configured ? "模型配置" : "配置模型 Key";
+        els.llmBtn.classList.toggle("llm-unconfigured", !configured);
+        els.llmBtn.title = configured
+            ? "已配置：" + (state.llmStatus.masked_key || "已保存")
+            : "尚未配置 DeepSeek API Key，点击填写";
+        if (els.modelHint) els.modelHint.classList.toggle("hidden", configured);
+    }
+
+    function setLlmNotice(text, success) {
+        els.llmError.textContent = text || "";
+        els.llmError.classList.toggle("hidden", !text);
+        els.llmError.classList.toggle("admin-success", !!success);
+    }
+
+    function renderLlmStatus() {
+        const info = state.llmStatus || {};
+        els.llmStatus.replaceChildren();
+
+        const chip = document.createElement("span");
+        chip.className = "llm-status-chip " + (info.configured ? "on" : "off");
+        chip.textContent = info.configured ? "已配置" : "未配置";
+        els.llmStatus.appendChild(chip);
+
+        const detail = document.createElement("span");
+        detail.className = "llm-status-detail";
+        if (info.configured) {
+            detail.textContent = (info.masked_key || "已保存") +
+                (info.updated_at ? " · 更新于 " + String(info.updated_at).replace("T", " ").slice(0, 16) : "");
+        } else {
+            detail.textContent = info.warning || "配置后才能发起问答";
+        }
+        els.llmStatus.appendChild(detail);
+
+        els.llmMeta.textContent =
+            "模型 " + (info.model_main || "—") +
+            (info.model_expert ? " / " + info.model_expert : "") +
+            " · " + (info.base_url || "");
+
+        els.llmKeyInput.placeholder = info.configured
+            ? "已保存 " + (info.masked_key || "") + "，输入新 Key 可覆盖"
+            : "sk-...";
+        renderLlmBadge();
+    }
+
+    async function loadLlmConfig(silent) {
+        if (!state.auth || !state.auth.user) {
+            state.llmStatus = null;
+            renderLlmBadge();
+            return null;
+        }
+        try {
+            const response = await fetch("/api/llm/config", { headers: authHeaders() });
+            if (!response.ok) {
+                if (response.status === 401) handleAuthError(401, "登录已失效，请重新登录");
+                throw new Error("HTTP " + response.status);
+            }
+            state.llmStatus = await response.json();
+            if (!silent) renderLlmStatus();
+            else renderLlmBadge();
+            return state.llmStatus;
+        } catch (err) {
+            if (!silent) setLlmNotice("读取模型配置失败：" + (err && err.message ? err.message : err));
+            return null;
+        }
+    }
+
+    async function openLlm() {
+        if (!state.auth || !state.auth.user) return;
+        els.llmOverlay.classList.remove("hidden");
+        els.llmKeyInput.value = "";
+        setLlmNotice("");
+        els.llmStatus.textContent = "加载中…";
+        await loadLlmConfig(false);
+        renderLlmStatus();
+        els.llmKeyInput.focus();
+    }
+
+    function closeLlm() {
+        els.llmOverlay.classList.add("hidden");
+        els.llmKeyInput.value = "";
+    }
+
+    async function saveLlmKey() {
+        const key = els.llmKeyInput.value.trim();
+        if (!key) {
+            setLlmNotice("请输入 DeepSeek API Key");
+            els.llmKeyInput.focus();
+            return;
+        }
+        els.llmSave.disabled = true;
+        setLlmNotice("");
+        try {
+            const response = await fetch("/api/llm/config", {
+                method: "PUT",
+                headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                body: JSON.stringify({ api_key: key }),
+            });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string" ? payload.detail : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            state.llmStatus = await response.json();
+            els.llmKeyInput.value = "";
+            renderLlmStatus();
+            setLlmNotice("已保存，当前用户后续问答将使用这个 Key", true);
+            showToast("模型 Key 已保存");
+        } catch (err) {
+            setLlmNotice("保存失败：" + (err && err.message ? err.message : err));
+        } finally {
+            els.llmSave.disabled = false;
+        }
+    }
+
+    async function testLlmKey() {
+        const key = els.llmKeyInput.value.trim();
+        els.llmTest.disabled = true;
+        setLlmNotice("正在测试连接…");
+        try {
+            const response = await fetch("/api/llm/config/test", {
+                method: "POST",
+                headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+                body: JSON.stringify(key ? { api_key: key } : {}),
+            });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string" ? payload.detail : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            const payload = await response.json();
+            setLlmNotice(
+                "连接成功：" + (payload.model || "DeepSeek") +
+                " · " + formatDuration(payload.latency_ms),
+                true
+            );
+        } catch (err) {
+            setLlmNotice("连接失败：" + (err && err.message ? err.message : err));
+        } finally {
+            els.llmTest.disabled = false;
+        }
+    }
+
+    async function clearLlmKey() {
+        if (!window.confirm("确定删除已保存的 DeepSeek API Key 吗？删除后将无法发起问答。")) {
+            return;
+        }
+        els.llmClear.disabled = true;
+        setLlmNotice("");
+        try {
+            const response = await fetch("/api/llm/config", {
+                method: "DELETE",
+                headers: authHeaders(),
+            });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) detail = payload.detail;
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            state.llmStatus = await response.json();
+            renderLlmStatus();
+            setLlmNotice("已删除已保存的 Key", true);
+        } catch (err) {
+            setLlmNotice("删除失败：" + (err && err.message ? err.message : err));
+        } finally {
+            els.llmClear.disabled = false;
+        }
+    }
+
+    // ---------------------------------------------------------------- 运行日志
+
+    function setLogsState(text, tone) {
+        els.logsState.textContent = text || "";
+        els.logsState.classList.toggle("loading", tone === "loading");
+        els.logsState.classList.toggle("error", tone === "error");
+    }
+
+    function logLineTone(line) {
+        const text = String(line || "");
+        if (/\s(ERROR|CRITICAL)\s/.test(text)) return "error";
+        if (/\sWARNING\s/.test(text)) return "warning";
+        return "info";
+    }
+
+    function scheduleLogsAuto() {
+        if (state.logs.timer) {
+            window.clearTimeout(state.logs.timer);
+            state.logs.timer = null;
+        }
+        if (!els.logsAuto.checked || els.logsOverlay.classList.contains("hidden")) return;
+        state.logs.timer = window.setTimeout(async () => {
+            await loadLogs(true);
+            scheduleLogsAuto();
+        }, 5000);
+    }
+
+    function setLogsFile(file, reload) {
+        state.logs.file = file === "error" ? "error" : "app";
+        document.querySelectorAll(".logs-tab").forEach((item) => {
+            const active = item.dataset.logFile === state.logs.file;
+            item.classList.toggle("active", active);
+            item.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        els.logsLevel.value = state.logs.file === "error" ? "ERROR" : "ALL";
+        if (reload) loadLogs(false);
+    }
+
+    async function openLogs() {
+        const user = state.auth && state.auth.user;
+        if (!user || user.role !== "admin") return;
+        els.logsOverlay.classList.remove("hidden");
+        setLogsFile("app", false);
+        setLogsState("加载中…", "loading");
+        await loadLogs(false);
+        scheduleLogsAuto();
+    }
+
+    function closeLogs() {
+        els.logsOverlay.classList.add("hidden");
+        if (state.logs.timer) {
+            window.clearTimeout(state.logs.timer);
+            state.logs.timer = null;
+        }
+        setLogsState("已暂停");
+    }
+
+    function renderLogs(payload) {
+        const nearBottom = els.logsBody.scrollHeight - els.logsBody.scrollTop - els.logsBody.clientHeight < 80;
+        els.logsBody.replaceChildren();
+
+        const lines = Array.isArray(payload.lines) ? payload.lines : [];
+        if (!lines.length) {
+            const empty = document.createElement("p");
+            empty.className = "logs-empty";
+            empty.textContent = payload.message || "暂无匹配日志";
+            els.logsBody.appendChild(empty);
+        } else {
+            const fragment = document.createDocumentFragment();
+            lines.forEach((line) => {
+                const row = document.createElement("div");
+                row.className = "log-line " + logLineTone(line);
+                row.textContent = line;
+                fragment.appendChild(row);
+            });
+            els.logsBody.appendChild(fragment);
+        }
+
+        const sizeKb = Math.max(0, Math.round((Number(payload.size) || 0) / 1024));
+        const meta = [
+            "共 " + (payload.count || 0) + " 行",
+            "扫描 " + (payload.scanned || 0) + " 行",
+            payload.filename || "",
+            sizeKb + " KB",
+            payload.updated_at ? "更新于 " + payload.updated_at : "",
+        ].filter(Boolean).join(" · ");
+        els.logsMeta.textContent = meta + (payload.truncated ? " · 仅显示最近部分" : "");
+
+        if (nearBottom || !lines.length) {
+            els.logsBody.scrollTop = els.logsBody.scrollHeight;
+        }
+    }
+
+    async function loadLogs(silent) {
+        if (state.logs.loading) return;
+        state.logs.loading = true;
+        if (!silent) setLogsState("加载中…", "loading");
+        try {
+            const params = new URLSearchParams({
+                file: state.logs.file,
+                lines: els.logsLines.value || "200",
+                level: els.logsLevel.value || "ALL",
+                keyword: els.logsKeyword.value.trim(),
+            });
+            const response = await fetch("/api/admin/logs?" + params.toString(), {
+                headers: authHeaders(),
+            });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string" ? payload.detail : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            const payload = await response.json();
+            renderLogs(payload);
+            setLogsState(els.logsAuto.checked ? "自动刷新中" : "已暂停");
+        } catch (err) {
+            els.logsMeta.textContent = "加载日志失败：" + (err && err.message ? err.message : err);
+            setLogsState("加载失败", "error");
+        } finally {
+            state.logs.loading = false;
+        }
+    }
+
     function logout() {
         saveAuth(null);
+        closeLogs();
         state.kbTasks.forEach((task) => {
             if (task.timer) window.clearTimeout(task.timer);
         });
@@ -255,6 +629,9 @@
         els.kbOverlay.classList.add("hidden");
         els.skillsOverlay.classList.add("hidden");
         els.adminOverlay.classList.add("hidden");
+        els.docOverlay.classList.add("hidden");
+        els.llmOverlay.classList.add("hidden");
+        state.llmStatus = null;
         hideAuth();
         showAuth();
         renderUserArea();
@@ -313,6 +690,7 @@
             saveAuth({ token: payload.token, user: payload.user });
             hideAuth();
             renderUserArea();
+            await loadLlmConfig(true);
             els.authForm.reset();
         } catch (err) {
             showAuthError("网络请求失败：" + (err && err.message ? err.message : err));
@@ -1321,16 +1699,37 @@
         const content = document.createElement("div");
         content.className = "answer-content streaming";
 
+        // 答案下方的引用区：可展开条款原文，并跳转完整文档。
+        const citations = document.createElement("section");
+        citations.className = "answer-citations hidden";
+
+        const citationsHead = document.createElement("div");
+        citationsHead.className = "answer-citations-head";
+        const citationsTitle = document.createElement("span");
+        citationsTitle.className = "answer-citations-title";
+        citationsTitle.textContent = "引用来源";
+        const citationsCount = document.createElement("span");
+        citationsCount.className = "answer-citations-count";
+        citationsCount.textContent = "0";
+        const citationsHint = document.createElement("span");
+        citationsHint.className = "answer-citations-hint";
+        citationsHint.textContent = "展开查看条款原文 · 可跳转完整文档";
+        citationsHead.append(citationsTitle, citationsCount, citationsHint);
+
+        const citationsList = document.createElement("div");
+        citationsList.className = "answer-citations-list";
+        citations.append(citationsHead, citationsList);
+
         const typing = document.createElement("div");
         typing.className = "typing-indicator";
         typing.setAttribute("aria-label", "正在思考");
         typing.innerHTML = "<span></span><span></span><span></span>";
 
-        bubble.append(role, content, typing);
+        bubble.append(role, content, citations, typing);
         wrap.appendChild(bubble);
         els.messages.appendChild(wrap);
 
-        state.answer = { content, typing };
+        state.answer = { content, typing, citations, citationsList, citationsCount };
         scrollChat(true);
         return state.answer;
     }
@@ -1352,7 +1751,10 @@
         const text = message ? String(message) : "未知错误";
         if (!state.answer) return;
         removeTyping();
-        state.rawAnswer += (state.rawAnswer ? "\n\n" : "") + "【错误】" + text;
+        const requestHint = state.requestId
+            ? "\n请求编号：" + state.requestId + "（可在管理员「运行日志」中检索）"
+            : "";
+        state.rawAnswer += (state.rawAnswer ? "\n\n" : "") + "【错误】" + text + requestHint;
         renderAnswer();
         state.answer.content.classList.add("has-error");
         state.answer.content.classList.remove("streaming");
@@ -1374,8 +1776,13 @@
         const title = String(data.title || data.doc_title || "未命名制度");
         const articleNo = data.article_no ?? data.articleNo ?? data.article ?? "";
         const page = data.page ?? null;
-        const snippet = String(data.snippet || data.text || data.content || "");
+        const snippet = String(data.snippet || data.content || "");
+        const text = String(data.text || data.full_text || data.content || snippet || "");
         const docId = String(data.doc_id || data.docId || "");
+        const level = data.level === undefined || data.level === null ? null : Number(data.level);
+        const version = String(data.version || "");
+        const effectiveDate = String(data.effective_date || data.effectiveDate || "");
+        const status = String(data.status || "");
 
         let citation = null;
         if (refIdRaw) {
@@ -1392,7 +1799,13 @@
             citation.articleNo = articleNo;
             citation.page = page;
             citation.snippet = snippet || citation.snippet;
+            // 同一引用可能先到短摘要、后到全文：保留更长正文
+            if (text && text.length >= String(citation.text || "").length) citation.text = text;
             citation.docId = docId || citation.docId;
+            if (Number.isFinite(level)) citation.level = level;
+            if (version) citation.version = version;
+            if (effectiveDate) citation.effectiveDate = effectiveDate;
+            if (status) citation.status = status;
         } else {
             citation = {
                 refId: refIdRaw || "E" + (state.citations.length + 1),
@@ -1400,12 +1813,18 @@
                 articleNo,
                 page,
                 snippet,
+                text,
                 docId,
+                level: Number.isFinite(level) ? level : null,
+                version,
+                effectiveDate,
+                status,
             };
             state.citations.push(citation);
         }
 
         renderCitations();
+        renderAnswerCitations();
         if (state.rawAnswer) renderAnswer();
     }
 
@@ -1444,14 +1863,9 @@
 
             const meta = document.createElement("span");
             meta.className = "citation-meta";
-            const parts = [];
-            if (citation.articleNo !== "" && citation.articleNo !== null) {
-                parts.push("第 " + citation.articleNo + " 条");
-            }
-            if (citation.page !== null && citation.page !== "") {
-                parts.push("第 " + citation.page + " 页");
-            }
+            const parts = citationMetaParts(citation);
             meta.textContent = parts.join(" · ") || "查看条款详情";
+            if (parts.length > 3) meta.title = parts.join(" · ");
 
             body.append(title, meta);
             card.append(ref, body);
@@ -1459,8 +1873,7 @@
         });
     }
 
-    function openCitation(citation) {
-        els.modalTitle.textContent = "【" + citation.refId + "】《" + citation.title + "》";
+    function citationMetaParts(citation) {
         const parts = [];
         if (citation.articleNo !== "" && citation.articleNo !== null) {
             parts.push("第 " + citation.articleNo + " 条");
@@ -1468,9 +1881,132 @@
         if (citation.page !== null && citation.page !== "") {
             parts.push("第 " + citation.page + " 页");
         }
-        if (citation.docId) parts.push("doc: " + citation.docId);
-        els.modalMeta.textContent = parts.join(" · ");
-        els.modalBody.textContent = citation.snippet || "（该条款暂无摘要）";
+        if (citation.version) parts.push("版本 " + citation.version);
+        if (citation.effectiveDate) parts.push("生效 " + citation.effectiveDate);
+        if (citation.level !== null && citation.level !== undefined) {
+            parts.push("文档 Lv." + citation.level);
+        }
+        if (citation.status) {
+            parts.push(citation.status === "archived" ? "历史版本" : "现行有效");
+        }
+        return parts;
+    }
+
+    // 答案下方的引用区：既方便展开看原文，也作为跳转完整文档的入口。
+    function renderAnswerCitations() {
+        if (!state.answer || !state.answer.citationsList) return;
+        const { citations, citationsList, citationsCount } = state.answer;
+
+        if (!state.citations.length) {
+            citations.classList.add("hidden");
+            if (citationsCount) citationsCount.textContent = "0";
+            citationsList.replaceChildren();
+            return;
+        }
+
+        // 重建列表时保留用户已经展开的条目
+        const openRefs = new Set(
+            Array.from(citationsList.querySelectorAll("details.answer-cite[open]"))
+                .map((item) => item.dataset.ref)
+        );
+
+        citationsList.replaceChildren();
+        state.citations.forEach((citation) => {
+            const item = buildAnswerCitation(citation);
+            if (openRefs.has(citation.refId)) item.open = true;
+            citationsList.appendChild(item);
+        });
+        if (citationsCount) citationsCount.textContent = String(state.citations.length);
+        citations.classList.remove("hidden");
+    }
+
+    function buildAnswerCitation(citation) {
+        const details = document.createElement("details");
+        details.className = "answer-cite";
+        details.dataset.ref = citation.refId;
+
+        const summary = document.createElement("summary");
+        summary.className = "answer-cite-summary";
+
+        const ref = document.createElement("span");
+        ref.className = "answer-cite-ref";
+        ref.textContent = citation.refId;
+
+        const title = document.createElement("span");
+        title.className = "answer-cite-title";
+        title.textContent = "《" + citation.title + "》";
+
+        const meta = document.createElement("span");
+        meta.className = "answer-cite-meta";
+        meta.textContent = citationMetaParts(citation).join(" · ") || "查看条款原文";
+
+        summary.append(ref, title, meta);
+        if (citation.level !== null && citation.level !== undefined) {
+            const level = document.createElement("span");
+            level.className = "answer-cite-level level-" + (Number(citation.level) || 4);
+            level.textContent = "Lv." + (Number(citation.level) || 4);
+            summary.appendChild(level);
+        }
+        const arrow = document.createElement("span");
+        arrow.className = "answer-cite-arrow";
+        arrow.textContent = "▾";
+        summary.appendChild(arrow);
+
+        const body = document.createElement("div");
+        body.className = "answer-cite-body";
+
+        const text = document.createElement("p");
+        text.className = "answer-cite-text";
+        text.textContent = citation.text || citation.snippet || "（该条款暂无原文）";
+        body.appendChild(text);
+
+        const actions = document.createElement("div");
+        actions.className = "answer-cite-actions";
+
+        const docBtn = document.createElement("button");
+        docBtn.type = "button";
+        docBtn.className = "cite-action primary";
+        docBtn.textContent = "查看完整文档";
+        docBtn.disabled = !citation.docId;
+        docBtn.addEventListener("click", () => openDocument(citation.docId, citation.articleNo, citation.page));
+
+        const fileBtn = document.createElement("button");
+        fileBtn.type = "button";
+        fileBtn.className = "cite-action";
+        fileBtn.textContent = "打开原始文件";
+        fileBtn.disabled = !citation.docId;
+        fileBtn.addEventListener("click", () => openSourceFile(citation.docId, citation.page));
+
+        actions.append(docBtn, fileBtn);
+        body.appendChild(actions);
+        details.append(summary, body);
+        return details;
+    }
+
+    function openCitation(citation) {
+        els.modalTitle.textContent = "【" + citation.refId + "】《" + citation.title + "》";
+        els.modalMeta.textContent = citationMetaParts(citation).join(" · ") || "条款详情";
+
+        els.modalActions.replaceChildren();
+        els.modalActions.classList.add("hidden");
+        if (citation.docId) {
+            const docBtn = document.createElement("button");
+            docBtn.type = "button";
+            docBtn.className = "cite-action primary";
+            docBtn.textContent = "查看完整文档";
+            docBtn.addEventListener("click", () =>
+                openDocument(citation.docId, citation.articleNo, citation.page)
+            );
+            const fileBtn = document.createElement("button");
+            fileBtn.type = "button";
+            fileBtn.className = "cite-action";
+            fileBtn.textContent = "打开原始文件";
+            fileBtn.addEventListener("click", () => openSourceFile(citation.docId, citation.page));
+            els.modalActions.append(docBtn, fileBtn);
+            els.modalActions.classList.remove("hidden");
+        }
+
+        els.modalBody.textContent = citation.text || citation.snippet || "（该条款暂无摘要）";
         els.modalOverlay.classList.remove("hidden");
         els.modalClose.focus();
     }
@@ -1479,13 +2015,241 @@
         els.modalOverlay.classList.add("hidden");
     }
 
-    function handleCiteRefClick(refId) {
-        const citation = findCitation(refId);
-        if (citation) {
-            openCitation(citation);
-        } else {
-            setTraceStatus("引用 " + refId + " 的详情尚未推送", "error");
+    function closeDoc() {
+        els.docOverlay.classList.add("hidden");
+    }
+
+    function showToast(text, tone) {
+        if (!els.toast) return;
+        els.toast.textContent = text;
+        els.toast.className = "toast" + (tone === "error" ? " toast-error" : "");
+        if (state.toastTimer) window.clearTimeout(state.toastTimer);
+        state.toastTimer = window.setTimeout(() => {
+            els.toast.classList.add("hidden");
+        }, 3600);
+    }
+
+    async function openDocument(docId, articleNo, page) {
+        if (!docId) return;
+
+        const requestId = ++state.docRequest;
+        els.docOverlay.classList.remove("hidden");
+        els.docTitle.textContent = "完整文档";
+        els.docMeta.textContent = "";
+        els.docActions.replaceChildren();
+        els.docNotice.textContent = "";
+        els.docNotice.classList.add("hidden");
+        els.docBody.replaceChildren();
+        const loading = document.createElement("p");
+        loading.className = "doc-loading";
+        loading.textContent = "加载文档中…";
+        els.docBody.appendChild(loading);
+
+        try {
+            const response = await fetch("/api/kb/docs/" + encodeURIComponent(docId), {
+                headers: authHeaders(),
+            });
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string"
+                            ? payload.detail
+                            : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+            const doc = await response.json();
+            if (requestId !== state.docRequest) return;
+            renderDocument(doc, articleNo, page, requestId);
+        } catch (err) {
+            if (requestId !== state.docRequest) return;
+            els.docBody.replaceChildren();
+            els.docNotice.textContent = "无法打开完整文档：" + (err && err.message ? err.message : err);
+            els.docNotice.classList.remove("hidden");
         }
+    }
+
+    function renderDocument(doc, articleNo, page, requestId) {
+        const clauses = Array.isArray(doc.clauses) ? doc.clauses : [];
+
+        els.docTitle.textContent = "《" + (doc.title || "未命名制度") + "》";
+
+        const metaParts = [];
+        if (doc.version) metaParts.push("版本 " + doc.version);
+        if (doc.effective_date) metaParts.push("生效 " + doc.effective_date);
+        metaParts.push(doc.status === "archived" ? "历史版本" : "现行有效");
+        metaParts.push("Lv." + (Number(doc.level) || 4));
+        const myLevel = state.auth && state.auth.user ? Number(state.auth.user.level) || 1 : null;
+        if (myLevel) metaParts.push("您为 Lv." + myLevel);
+        if (Array.isArray(doc.scope) && doc.scope.length) {
+            metaParts.push("可见范围 " + doc.scope.join("、"));
+        }
+        metaParts.push("条款 " + clauses.length + " 条");
+        els.docMeta.textContent = metaParts.join(" · ");
+
+        // 目标条款（用于定位 + 原始文件翻页）
+        let target = null;
+        if (articleNo !== null && articleNo !== undefined && articleNo !== "") {
+            target = clauses.find((clause) => String(clause.article_no) === String(articleNo)) || null;
+        }
+        let targetPage = page;
+        if ((targetPage === null || targetPage === undefined || targetPage === "") && target) {
+            targetPage = target.page;
+        }
+
+        els.docActions.replaceChildren();
+        if (target) {
+            const targetHint = document.createElement("span");
+            targetHint.className = "doc-target-hint";
+            targetHint.textContent = "已定位到第 " + target.article_no + " 条";
+            els.docActions.appendChild(targetHint);
+        }
+        if (doc.source_available) {
+            const fileBtn = document.createElement("button");
+            fileBtn.type = "button";
+            fileBtn.className = "cite-action";
+            fileBtn.textContent = "打开原始文件" + (doc.source_ext === "pdf" ? "（PDF）" : "");
+            fileBtn.addEventListener("click", () =>
+                openSourceFile(doc.doc_id || doc.id, targetPage, doc.source_ext)
+            );
+            els.docActions.appendChild(fileBtn);
+        } else {
+            const hint = document.createElement("span");
+            hint.className = "doc-source-hint";
+            hint.textContent = "原始文件不可用，可阅读下方全文";
+            els.docActions.appendChild(hint);
+        }
+        if (doc.source_name) {
+            const source = document.createElement("span");
+            source.className = "doc-source-name";
+            source.textContent = doc.source_name;
+            source.title = doc.source_name;
+            els.docActions.appendChild(source);
+        }
+
+        if (!clauses.length) {
+            const empty = document.createElement("p");
+            empty.className = "doc-loading";
+            empty.textContent = "该文档暂无可展示的条款。";
+            els.docBody.replaceChildren(empty);
+            return;
+        }
+
+        const list = document.createElement("div");
+        list.className = "doc-clauses";
+        clauses.forEach((clause) => {
+            const section = document.createElement("section");
+            section.className = "doc-clause";
+            const isTarget = target && String(clause.article_no) === String(target.article_no);
+            if (isTarget) section.classList.add("highlight");
+
+            const head = document.createElement("div");
+            head.className = "doc-clause-head";
+
+            const no = document.createElement("span");
+            no.className = "doc-clause-no";
+            no.textContent = "第" + (clause.article_no || "?") + "条";
+            head.appendChild(no);
+
+            if (clause.title) {
+                const title = document.createElement("span");
+                title.className = "doc-clause-title";
+                title.textContent = clause.title;
+                head.appendChild(title);
+            }
+            if (clause.page !== null && clause.page !== undefined && clause.page !== "") {
+                const pageEl = document.createElement("span");
+                pageEl.className = "doc-clause-page";
+                pageEl.textContent = "第 " + clause.page + " 页";
+                head.appendChild(pageEl);
+            }
+
+            const content = document.createElement("p");
+            content.className = "doc-clause-content";
+            content.textContent = clause.content || "（无正文）";
+
+            section.append(head, content);
+            list.appendChild(section);
+        });
+
+        if (requestId !== state.docRequest) return;
+        els.docBody.replaceChildren(list);
+
+        const highlighted = list.querySelector(".doc-clause.highlight");
+        if (highlighted) {
+            window.setTimeout(() => highlighted.scrollIntoView({ block: "center" }), 30);
+        }
+    }
+
+    async function openSourceFile(docId, page, ext) {
+        if (!docId) return;
+
+        // 先同步开窗，避免 fetch await 之后被浏览器拦截弹窗。
+        const win = window.open("", "_blank");
+        try {
+            const response = await fetch(
+                "/api/kb/docs/" + encodeURIComponent(docId) + "/file",
+                { headers: authHeaders() }
+            );
+            if (!response.ok) {
+                let detail = "HTTP " + response.status;
+                try {
+                    const payload = await response.json();
+                    if (payload && payload.detail) {
+                        detail = typeof payload.detail === "string"
+                            ? payload.detail
+                            : stringifyValue(payload.detail);
+                    }
+                } catch (err) { /* ignore */ }
+                if (response.status === 401) handleAuthError(401, detail);
+                throw new Error(detail);
+            }
+
+            const blob = await response.blob();
+            const url = URL.createObjectURL(blob);
+            const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+            const isPdf = contentType.indexOf("pdf") !== -1 || String(ext || "").toLowerCase() === "pdf";
+            const target = isPdf && page !== null && page !== undefined && page !== ""
+                ? url + "#page=" + encodeURIComponent(page)
+                : url;
+
+            if (win) {
+                win.location.href = target;
+            } else {
+                showToast("浏览器拦截了新窗口，请允许本站弹窗后重试", "error");
+            }
+            window.setTimeout(() => URL.revokeObjectURL(url), 120000);
+        } catch (err) {
+            if (win) win.close();
+            showToast("无法打开原始文件：" + (err && err.message ? err.message : err), "error");
+        }
+    }
+
+    function handleCiteRefClick(refId, origin) {
+        // 优先展开「同一条回答」里的引用卡片：这样历史回答里的【E1】也能用。
+        const bubble = origin && origin.closest ? origin.closest(".bubble") : null;
+        const list = bubble
+            ? bubble.querySelector(".answer-citations-list")
+            : (state.answer && state.answer.citationsList);
+        const target = list
+            ? Array.from(list.querySelectorAll("details.answer-cite"))
+                .find((item) => item.dataset.ref === refId)
+            : null;
+        if (target) {
+            target.open = true;
+            target.classList.add("flash");
+            window.setTimeout(() => target.classList.remove("flash"), 1200);
+            target.scrollIntoView({ behavior: "smooth", block: "center" });
+            return;
+        }
+
+        const citation = findCitation(refId);
+        if (citation) openCitation(citation);
+        else setTraceStatus("引用 " + refId + " 的详情尚未推送", "error");
     }
 
     // ---------------------------------------------------------------- 链路面板
@@ -1562,6 +2326,7 @@
         state.citations = [];
         state.rawAnswer = "";
         state.answer = null;
+        state.requestId = "";
         state.running.clear();
         state.agentsSeen = [];
         state.flashTimers.forEach((timer) => window.clearTimeout(timer));
@@ -1855,6 +2620,7 @@
             }),
         });
 
+        state.requestId = response.headers.get("X-Request-ID") || "";
         if (!response.ok) {
             let detail = "HTTP " + response.status;
             try {
@@ -1870,6 +2636,9 @@
             if (response.status === 401) {
                 logout();
                 showAuthError(detail || "登录已失效，请重新登录");
+            } else if (response.status === 400 && detail.indexOf("API Key") !== -1) {
+                // 后端明确提示未配置 Key：直接打开配置弹窗
+                openLlm();
             }
             throw new Error(detail);
         }
@@ -2114,7 +2883,7 @@
 
     els.messages.addEventListener("click", (event) => {
         const target = event.target.closest(".cite-ref");
-        if (target) handleCiteRefClick(target.dataset.ref);
+        if (target) handleCiteRefClick(target.dataset.ref, target);
     });
 
     els.messages.addEventListener("keydown", (event) => {
@@ -2122,15 +2891,77 @@
         const target = event.target.closest(".cite-ref");
         if (!target) return;
         event.preventDefault();
-        handleCiteRefClick(target.dataset.ref);
+        handleCiteRefClick(target.dataset.ref, target);
     });
 
     els.modalClose.addEventListener("click", closeModal);
     els.modalOverlay.addEventListener("click", (event) => {
         if (event.target === els.modalOverlay) closeModal();
     });
+    els.docClose.addEventListener("click", closeDoc);
+    els.docOverlay.addEventListener("click", (event) => {
+        if (event.target === els.docOverlay) closeDoc();
+    });
+
+    // 模型配置
+    els.llmBtn.addEventListener("click", openLlm);
+    els.llmClose.addEventListener("click", closeLlm);
+    els.llmOverlay.addEventListener("click", (event) => {
+        if (event.target === els.llmOverlay) closeLlm();
+    });
+    els.llmSave.addEventListener("click", saveLlmKey);
+    els.llmTest.addEventListener("click", testLlmKey);
+    els.llmClear.addEventListener("click", clearLlmKey);
+    els.llmKeyInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            saveLlmKey();
+        }
+    });
+
+    // 运行日志
+    els.logsBtn.addEventListener("click", openLogs);
+    els.logsClose.addEventListener("click", closeLogs);
+    els.logsOverlay.addEventListener("click", (event) => {
+        if (event.target === els.logsOverlay) closeLogs();
+    });
+    els.logsRefresh.addEventListener("click", () => loadLogs(false));
+    els.logsLevel.addEventListener("change", () => loadLogs(false));
+    els.logsLines.addEventListener("change", () => loadLogs(false));
+    els.logsKeyword.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            loadLogs(false);
+        }
+    });
+    els.logsAuto.addEventListener("change", () => {
+        if (els.logsAuto.checked) {
+            loadLogs(false);
+            scheduleLogsAuto();
+        } else {
+            scheduleLogsAuto();
+            setLogsState("已暂停");
+        }
+    });
+    document.querySelectorAll(".logs-tab").forEach((tab) => {
+        tab.addEventListener("click", () => setLogsFile(tab.dataset.logFile, true));
+    });
+
     document.addEventListener("keydown", (event) => {
         if (event.key !== "Escape") return;
+        // 上层弹窗优先关闭：完整文档 > 条款弹窗 > 模型配置 > 管理面板
+        if (!els.docOverlay.classList.contains("hidden")) {
+            closeDoc();
+            return;
+        }
+        if (!els.llmOverlay.classList.contains("hidden")) {
+            closeLlm();
+            return;
+        }
+        if (!els.logsOverlay.classList.contains("hidden")) {
+            closeLogs();
+            return;
+        }
         if (!els.modalOverlay.classList.contains("hidden")) closeModal();
         if (!els.adminOverlay.classList.contains("hidden")) els.adminOverlay.classList.add("hidden");
         if (!els.kbOverlay.classList.contains("hidden")) els.kbOverlay.classList.add("hidden");
@@ -2152,6 +2983,7 @@
                 const user = await response.json();
                 saveAuth({ token: state.auth.token, user: user });
                 renderUserArea();
+                await loadLlmConfig(true);
             } else if (response.status === 401) {
                 logout();
                 showAuth();

@@ -49,7 +49,8 @@ run_answer_once(question, user_scope=["employee"], session_id=f"eval-{id}")，
 依赖
 ----
 app.graph.supervisor_graph.run_answer_once（其他开发者并行实现，本脚本只按签名调用）。
-需要可用的 DEEPSEEK_API_KEY、已建库的 Chroma/MySQL/BM25 索引与 Ollama embedding 服务。
+需要评估用户（默认 admin）已在页面「模型配置」中填写 DeepSeek Key，以及已建库的
+Chroma/MySQL/BM25 索引与 Ollama embedding 服务。
 异常（key 未配、LLM 调用失败等）打印中文提示并以 exit 1 退出。
 """
 from __future__ import annotations
@@ -77,6 +78,11 @@ sys.stderr.reconfigure(encoding="utf-8")
 os.chdir(PROJECT_ROOT)
 
 from app.core.config import settings  # noqa: E402
+from app.llm.credentials import (  # noqa: E402
+    LLMKeyNotConfigured,
+    ensure_user_llm_configured,
+)
+from app.store.mysql import get_mysql  # noqa: E402
 
 FAMILY_ORDER = ["fact", "cross", "eligibility", "compare", "refuse"]
 CATEGORY_ORDER = ["路由错", "拒答误判", "引用伪造", "计算错", "召回缺"]
@@ -430,15 +436,26 @@ def _looks_refused(text: Any) -> bool:
 # ---------------------------------------------------------------------------
 # 数据集与评估
 # ---------------------------------------------------------------------------
-def _ensure_api_key() -> None:
-    key = (settings.deepseek_api_key or "").strip()
-    if not key or key.lower().startswith("sk-your"):
-        print("错误：未检测到可用的 DEEPSEEK_API_KEY。", file=sys.stderr)
+def _resolve_eval_user(username: str) -> int:
+    """解析评估所用用户，并确认其已在页面配置 DeepSeek Key。"""
+    try:
+        user = get_mysql().get_user(str(username or "").strip())
+    except Exception as exc:
+        print(f"错误：读取用户失败：{exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if not user:
+        print(f"错误：用户不存在：{username}", file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        ensure_user_llm_configured(user.get("id"))
+    except LLMKeyNotConfigured as exc:
+        print(f"错误：用户「{username}」尚未配置 DeepSeek Key：{exc}", file=sys.stderr)
         print(
-            "请先配置 DEEPSEEK_API_KEY（可复制 .env.example 为 .env 后填写），再运行本脚本。",
+            "请先登录页面，在右上角「模型配置」中填写该用户的 API Key，再运行本脚本。",
             file=sys.stderr,
         )
         raise SystemExit(1)
+    return int(user["id"])
 
 
 def load_dataset(path: Path, limit: int | None) -> list[dict[str, Any]]:
@@ -542,6 +559,7 @@ def evaluate_one(
     question: dict[str, Any],
     gold_ids: list[tuple[str, str]],
     run_answer_once: Callable[..., dict[str, Any]],
+    user_id: int,
 ) -> dict[str, Any]:
     question_id = str(question.get("id", ""))
     started = time.perf_counter()
@@ -551,6 +569,7 @@ def evaluate_one(
             user_scope=["employee"],
             user_level=4,  # 评测按最高可见层级，避免文档分级影响召回
             session_id=f"eval-{question_id}",
+            user_id=user_id,
         )
     except Exception as exc:
         print(
@@ -558,7 +577,7 @@ def evaluate_one(
             file=sys.stderr,
         )
         print(
-            "请先配置 DEEPSEEK_API_KEY（.env 中填写），并确认 DeepSeek 服务、"
+            "请确认该用户已在页面配置 DeepSeek Key，且 DeepSeek 服务、"
             "检索索引与 Ollama 均可用。",
             file=sys.stderr,
         )
@@ -595,7 +614,7 @@ def evaluate_one(
             file=sys.stderr,
         )
         print(
-            "请先配置 DEEPSEEK_API_KEY（.env 中填写），并确认模型服务与网络可用。",
+            "请确认该用户已在页面「模型配置」中填写 Key，并确认模型服务与网络可用。",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -1106,6 +1125,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=settings.eval_report_dir,
         help=f"报告输出目录（默认 {settings.eval_report_dir}）",
     )
+    parser.add_argument(
+        "--username",
+        default="admin",
+        help="使用该用户已配置的 DeepSeek Key（默认 admin）",
+    )
     return parser
 
 
@@ -1127,7 +1151,7 @@ def _load_run_answer_once() -> Callable[..., dict[str, Any]] | None:
 
 def main() -> int:
     args = build_parser().parse_args()
-    _ensure_api_key()
+    user_id = _resolve_eval_user(args.username)
 
     dataset_path = _resolve(args.dataset)
     report_dir = _resolve(args.report_dir)
@@ -1145,7 +1169,7 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     for index, (question, gold_ids) in enumerate(prepared, 1):
         print(f"[{index}/{len(prepared)}] {question.get('id', '?')} ...", flush=True)
-        results.append(evaluate_one(question, gold_ids, run_answer_once))
+        results.append(evaluate_one(question, gold_ids, run_answer_once, user_id))
 
     summary = summarize(results)
     by_family = summarize_by_family(results)

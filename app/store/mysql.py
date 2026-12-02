@@ -24,7 +24,7 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import create_engine, delete, func, select
+from sqlalchemy import and_, create_engine, delete, func, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session as OrmSession
@@ -42,6 +42,7 @@ from app.store.schemas import (
     RuleRow,
     Session as SessionRow,
     User,
+    UserLLMConfig,
 )
 
 logger = get_logger("store.mysql")
@@ -585,6 +586,40 @@ class MySQLStore:
                 result.append(_merge_clause_doc(clause, document))
             return result
 
+    def get_clauses_by_refs(
+        self,
+        refs: list[tuple[str, str]],
+        include_archived: bool = True,
+    ) -> list[dict]:
+        """按 (doc_id, article_no) 精确取条款 + 文档元数据（引用补全用）。
+
+        与 ``get_clauses(doc_ids=...)`` 相比只命中被引用的条款，避免为几条引用
+        把整篇文档的条款全部读出来。``include_archived`` 默认 True：跨版本对比
+        时引用可能指向已归档版本。
+        """
+        pairs = {
+            (str(doc_id), str(article_no))
+            for doc_id, article_no in (refs or [])
+            if doc_id and article_no
+        }
+        if not pairs:
+            return []
+
+        conditions = [
+            and_(Clause.doc_id == doc_id, Clause.article_no == article_no)
+            for doc_id, article_no in pairs
+        ]
+        with self._session_scope() as session:
+            stmt = (
+                select(Clause, Document)
+                .join(Document, Clause.doc_id == Document.id)
+                .where(or_(*conditions))
+            )
+            if not include_archived:
+                stmt = stmt.where(Document.status == "active")
+            rows = session.execute(stmt).all()
+            return [_merge_clause_doc(clause, document) for clause, document in rows]
+
     def list_versions(self, title_keyword: str) -> list[dict]:
         """按标题关键字列出版本（含 archived），按生效日期倒序。"""
         keyword = str(title_keyword or "").strip()
@@ -822,6 +857,41 @@ class MySQLStore:
                     entity.last_login_at = _now()
         except Exception:
             logger.warning("更新 last_login_at 失败 username=%s", username, exc_info=True)
+
+    # ---------------------------------------------------------------- 用户模型凭据
+
+    def get_user_llm_config(self, user_id: int) -> dict | None:
+        """取用户加密后的 API Key 行；不存在返回 None。"""
+        with self._session_scope() as session:
+            entity = session.get(UserLLMConfig, int(user_id))
+            return _row_to_dict(entity) if entity is not None else None
+
+    def upsert_user_llm_config(self, user_id: int, api_key_enc: str) -> dict:
+        """写入/替换用户 API Key 密文；返回更新后的行。"""
+        now = _now()
+        with self._session_scope() as session:
+            entity = session.get(UserLLMConfig, int(user_id))
+            if entity is None:
+                entity = UserLLMConfig(
+                    user_id=int(user_id),
+                    api_key_enc=str(api_key_enc),
+                    created_at=now,
+                )
+                session.add(entity)
+            else:
+                entity.api_key_enc = str(api_key_enc)
+            entity.updated_at = now
+            session.flush()
+            return _row_to_dict(entity)
+
+    def delete_user_llm_config(self, user_id: int) -> bool:
+        """删除用户 API Key；返回是否确实删除了记录。"""
+        with self._session_scope() as session:
+            entity = session.get(UserLLMConfig, int(user_id))
+            if entity is None:
+                return False
+            session.delete(entity)
+            return True
 
 
 # ---------------------------------------------------------------------------

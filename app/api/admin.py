@@ -7,11 +7,16 @@
 """
 from __future__ import annotations
 
+import os
+import re
+import time
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.config import settings
 from app.core.logger import get_logger
 from app.core.security import hash_password, require_admin
 from app.store.mysql import get_mysql
@@ -20,6 +25,79 @@ logger = get_logger("api.admin")
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 _LEVEL_MIN, _LEVEL_MAX = 1, 4
+
+# 日志查看：只允许固定文件，禁止任意路径读取
+_LOG_FILES = {"app": "app.log", "error": "error.log"}
+_LOG_START_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
+_LOG_LEVEL_RE = re.compile(r"^\S+\s+\S+\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s")
+_LOG_LEVELS = {"ALL", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+_LOG_MAX_CHARS = 2_000_000
+
+
+def _tail_file(path: Path, max_lines: int) -> list[str]:
+    """从文件尾部读最多 max_lines 行，避免把整份日志读进内存。"""
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        end = handle.tell()
+        chunk = 64 * 1024
+        data = b""
+        while end > 0 and data.count(b"\n") <= max_lines:
+            start = max(0, end - chunk)
+            handle.seek(start)
+            data = handle.read(end - start) + data
+            end = start
+            chunk = min(chunk * 2, 4 * 1024 * 1024)
+    lines = data.decode("utf-8", "replace").splitlines()
+    return lines[-max_lines:] if max_lines > 0 else []
+
+
+def _group_log_records(lines: list[str]) -> list[list[str]]:
+    """按时间戳行分组：一条日志的 traceback 续行归属同一条记录。
+
+    这样按 request_id 过滤时，traceback 不会因为续行不带 request_id 被丢掉。
+    """
+    records: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        if _LOG_START_RE.match(line):
+            if current:
+                records.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+        else:
+            current = [line]
+    if current:
+        records.append(current)
+    return records
+
+
+def _filter_logs(
+    lines: list[str], level: str, keyword: str, max_lines: int
+) -> list[str]:
+    needle = keyword.lower()
+    matched: list[str] = []
+    for record in _group_log_records(lines):
+        head = record[0] if record else ""
+        if level != "ALL":
+            found = _LOG_LEVEL_RE.match(head)
+            if found is None or found.group(1) != level:
+                continue
+        if needle and needle not in "\n".join(record).lower():
+            continue
+        matched.extend(record)
+
+    selected = matched[-max_lines:] if max_lines > 0 else []
+    # 防止 traceback 很长时响应过大：从尾部保留到 2MB 左右
+    total = 0
+    kept: list[str] = []
+    for line in reversed(selected):
+        total += len(line) + 1
+        if kept and total > _LOG_MAX_CHARS:
+            break
+        kept.append(line)
+    kept.reverse()
+    return kept
 
 
 def _public_user(user: dict[str, Any]) -> dict[str, Any]:
@@ -106,3 +184,72 @@ def update_user(
         admin.get("username"), user_id, body.level, body.is_active, bool(body.password),
     )
     return {"ok": True, "user": _public_user(updated)}
+
+
+@router.get("/logs")
+def read_logs(
+    file: str = Query(default="app", description="app=全部日志，error=错误日志"),
+    lines: int = Query(default=200, ge=20, le=1000),
+    level: str = Query(default="ALL", description="ALL/DEBUG/INFO/WARNING/ERROR/CRITICAL"),
+    keyword: str = Query(default="", max_length=200),
+    admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    """只读查看后端日志尾部；仅管理员可用。
+
+    用 ``keyword`` 传 request_id 即可定位一次请求的完整链路。
+    """
+    file_key = str(file or "app").strip().lower()
+    filename = _LOG_FILES.get(file_key)
+    if filename is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅支持 file=app 或 file=error",
+        )
+
+    level_value = str(level or "ALL").strip().upper()
+    if level_value not in _LOG_LEVELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="level 仅支持 ALL/DEBUG/INFO/WARNING/ERROR/CRITICAL",
+        )
+
+    keyword_value = str(keyword or "").strip()
+    path = Path(settings.log_dir) / filename
+    if not path.is_file():
+        return {
+            "file": file_key,
+            "filename": filename,
+            "level": level_value,
+            "keyword": keyword_value,
+            "lines": [],
+            "count": 0,
+            "size": 0,
+            "updated_at": None,
+            "message": "日志文件不存在（可能尚未产生）",
+        }
+
+    stat = path.stat()
+    scan_lines = min(max(lines * 8, 2000), 10000)
+    try:
+        scanned = _tail_file(path, scan_lines)
+        result = _filter_logs(scanned, level_value, keyword_value, lines)
+    except Exception:
+        logger.exception("读取日志失败 file=%s", filename)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="读取日志失败",
+        )
+
+    return {
+        "file": file_key,
+        "filename": filename,
+        "level": level_value,
+        "keyword": keyword_value,
+        "lines": result,
+        "count": len(result),
+        "scanned": len(scanned),
+        "truncated": len(scanned) >= scan_lines,
+        "size": stat.st_size,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
+        "message": "",
+    }

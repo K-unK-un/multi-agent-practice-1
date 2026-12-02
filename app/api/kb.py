@@ -19,11 +19,12 @@ from typing import Any
 
 import aiofiles
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.core.logger import get_logger
-from app.core.security import require_admin, require_kb_viewer
+from app.core.security import require_admin, require_auth, require_kb_viewer
 from app.ingest.pipeline import (
     SUPPORTED_SUFFIXES,
     create_task,
@@ -31,6 +32,11 @@ from app.ingest.pipeline import (
     rebuild_all,
     run_ingest,
     update_task,
+)
+from app.llm.credentials import (
+    LLMKeyNotConfigured,
+    ensure_user_llm_configured,
+    user_llm_context,
 )
 from app.store.chroma import get_chroma
 from app.store.mysql import get_mysql
@@ -82,6 +88,30 @@ def _source_name(source_path: Any) -> str:
     return _UPLOAD_PREFIX_RE.sub("", name)
 
 
+def _as_level(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _ensure_document_visible(document: dict, user: dict[str, Any]) -> None:
+    """文档分级硬校验：管理员放行；普通用户只能看 level <= 自身 level 的文档。
+
+    检索入口已按等级过滤，这里是「从引用跳转完整文档」时的最后一道闸门，
+    避免用户手改 URL 越级读取。
+    """
+    if user.get("role") == "admin":
+        return
+    doc_level = _as_level(document.get("level"), 4)
+    user_level = _as_level(user.get("level"), 1)
+    if doc_level > user_level:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"该文档为 Lv.{doc_level}，当前账号为 Lv.{user_level}，无权查看",
+        )
+
+
 def _update_vector_level(doc_id: str, level: int) -> None:
     """同步 Chroma 子块 metadata 的 level；失败只告警，MySQL 仍是权威来源。"""
     try:
@@ -110,20 +140,38 @@ def _update_vector_level(doc_id: str, level: int) -> None:
         )
 
 
+def _llm_configured(operator: dict[str, Any]) -> bool:
+    """操作人是否配置了 DeepSeek Key；未配置时跳过规则抽取但仍完成建库。"""
+    try:
+        ensure_user_llm_configured((operator or {}).get("id"))
+        return True
+    except LLMKeyNotConfigured:
+        return False
+
+
+_NO_KEY_WARNING = "未配置 DeepSeek API Key，规则表抽取已跳过；配置后可在「重建索引」补全"
+
+
 def _ingest_worker(task_id: str, path: str, operator: dict[str, Any]) -> None:
     """后台建库任务：pending → running → done/failed，状态写回任务注册表。
 
     等待串行锁期间保持 pending，前端显示为“排队中”。
     """
+    user_id = (operator or {}).get("id")
+    with_key = _llm_configured(operator)
     try:
         with _INGEST_LOCK:
             update_task(task_id, status="running")
-            result = run_ingest(
-                [path],
-                task_id=task_id,
-                task_kind="upload",
-                operator=operator,
-            )
+            with user_llm_context(user_id):
+                result = run_ingest(
+                    [path],
+                    task_id=task_id,
+                    task_kind="upload",
+                    operator=operator,
+                    with_rules=with_key,
+                )
+            if not with_key:
+                result.setdefault("warnings", []).append(_NO_KEY_WARNING)
         update_task(task_id, status="done", result=_json_safe(result))
         logger.info("文档建库完成 task_id=%s path=%s", task_id, path)
     except Exception as exc:
@@ -136,35 +184,42 @@ def _ingest_worker(task_id: str, path: str, operator: dict[str, Any]) -> None:
 
 def _reindex_worker(task_id: str, operator: dict[str, Any]) -> None:
     """后台全量重建索引任务：data/docs 全量扫描 + data/uploads 上传文件补扫。"""
+    user_id = (operator or {}).get("id")
+    with_key = _llm_configured(operator)
     try:
         with _INGEST_LOCK:
             update_task(task_id, status="running")
-            result = rebuild_all(
-                task_id=task_id,
-                task_kind="reindex",
-                operator=operator,
-            )
-            upload_dir = Path(settings.upload_dir)
-            upload_files = (
-                sorted(
-                    f for f in upload_dir.glob("*")
-                    if f.suffix.lower() in SUPPORTED_SUFFIXES
-                )
-                if upload_dir.exists()
-                else []
-            )
-            if upload_files:
-                extra = run_ingest(
-                    [str(f) for f in upload_files],
+            with user_llm_context(user_id):
+                result = rebuild_all(
                     task_id=task_id,
                     task_kind="reindex",
                     operator=operator,
+                    with_rules=with_key,
                 )
-                for key in ("documents", "clauses", "rules"):
-                    result[key] = result.get(key, 0) + extra.get(key, 0)
-                result.setdefault("warnings", []).extend(extra.get("warnings", []))
-                if "chroma_count" in extra:
-                    result["chroma_count"] = extra["chroma_count"]
+                upload_dir = Path(settings.upload_dir)
+                upload_files = (
+                    sorted(
+                        f for f in upload_dir.glob("*")
+                        if f.suffix.lower() in SUPPORTED_SUFFIXES
+                    )
+                    if upload_dir.exists()
+                    else []
+                )
+                if upload_files:
+                    extra = run_ingest(
+                        [str(f) for f in upload_files],
+                        task_id=task_id,
+                        task_kind="reindex",
+                        operator=operator,
+                        with_rules=with_key,
+                    )
+                    for key in ("documents", "clauses", "rules"):
+                        result[key] = result.get(key, 0) + extra.get(key, 0)
+                    result.setdefault("warnings", []).extend(extra.get("warnings", []))
+                    if "chroma_count" in extra:
+                        result["chroma_count"] = extra["chroma_count"]
+            if not with_key:
+                result.setdefault("warnings", []).append(_NO_KEY_WARNING)
         update_task(task_id, status="done", result=_json_safe(result))
         logger.info("全量重建索引完成 task_id=%s", task_id)
     except Exception as exc:
@@ -336,6 +391,109 @@ def list_documents(
             }
         )
     return documents
+
+
+@router.get("/docs/{doc_id}")
+def get_document_detail(
+    doc_id: str,
+    current_user: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
+    """完整文档视图：文档元数据 + 全部条款（引用跳转用）。
+
+    任何已登录用户都可访问，但只能打开 ``level <= 自身 level`` 的文档；
+    管理员不受限制。已归档文档同样可见（跨版本对比时引用的是历史版本）。
+    """
+    try:
+        store = get_mysql()
+        document = store.get_document(doc_id)
+        if document is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+        _ensure_document_visible(document, current_user)
+        rows = store.get_clauses(doc_ids=[doc_id], include_archived=True) or []
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("读取完整文档失败 doc_id=%s", doc_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="读取文档失败",
+        )
+
+    source_path = str(document.get("source_path") or "").strip()
+    source_file = Path(source_path) if source_path else None
+    source_available = bool(source_file and source_file.is_file())
+    suffix_source = document.get("source_name") or source_path
+    source_ext = Path(str(suffix_source)).suffix.lower().lstrip(".") if suffix_source else ""
+
+    clauses: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        clauses.append(
+            {
+                "article_no": str(row.get("article_no") or ""),
+                "title": row.get("clause_title") or "",
+                "chapter": row.get("chapter") or "",
+                "content": str(row.get("content") or ""),
+                "page": row.get("page"),
+                "order_no": row.get("order_no"),
+            }
+        )
+
+    effective_date = document.get("effective_date")
+    return {
+        "id": document.get("id"),
+        "doc_id": document.get("id"),
+        "title": document.get("title") or "",
+        "version": document.get("version"),
+        "effective_date": str(effective_date) if effective_date is not None else None,
+        "status": document.get("status") or "active",
+        "scope": list(document.get("scope") or []),
+        "level": _as_level(document.get("level"), 4),
+        "source_name": document.get("source_name") or _source_name(source_path),
+        "source_ext": source_ext,
+        "source_available": source_available,
+        "clauses": clauses,
+    }
+
+
+@router.get("/docs/{doc_id}/file")
+def get_document_file(
+    doc_id: str,
+    current_user: dict[str, Any] = Depends(require_auth),
+) -> FileResponse:
+    """返回原始文档文件（PDF / DOCX / MD / TXT），供「打开原文」使用。
+
+    与完整文档视图共用等级校验；源文件缺失（早期入库 / 文件被移动）时返回 404，
+    前端据此隐藏或提示。
+    """
+    try:
+        document = get_mysql().get_document(doc_id)
+    except Exception:
+        logger.exception("读取文档源文件失败 doc_id=%s", doc_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="读取文档失败",
+        )
+    if document is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    _ensure_document_visible(document, current_user)
+
+    source_path = str(document.get("source_path") or "").strip()
+    path = Path(source_path) if source_path else None
+    if path is None or not path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="原始文件不存在（可能为早期入库或文件已移动）",
+        )
+    if path.suffix.lower() not in SUPPORTED_SUFFIXES:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="原始文件格式不支持在线打开",
+        )
+
+    filename = document.get("source_name") or path.name
+    return FileResponse(path, filename=filename, content_disposition_type="inline")
 
 
 class DocLevelUpdate(BaseModel):

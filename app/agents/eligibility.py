@@ -14,10 +14,12 @@ from typing import Any
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
+from app.agents.graph_cache import KeyedAgentGraphCache
 from app.core.blackboard import blackboard_context
 from app.core.logger import get_logger
 from app.graph.state import SupervisorState
 from app.llm.client import get_llm
+from app.llm.credentials import user_llm_context
 from app.llm.prompts.eligibility import ELIGIBILITY_PROMPT
 from app.store.docstore import DocStore
 from app.tools.calc_tool import calculator_tool
@@ -29,12 +31,19 @@ logger = get_logger("agents.eligibility")
 
 AGENT_NAME = "eligibility"
 
-_graph = create_agent(
-    model=get_llm("main"),
-    tools=[search_tool, get_clause_tool, rule_table_tool, calculator_tool],
-    system_prompt=ELIGIBILITY_PROMPT,
-    name=AGENT_NAME,
-)
+_graph_cache = KeyedAgentGraphCache()
+
+
+def _get_graph():
+    """按当前用户 Key 构建/复用 Agent 图。"""
+    return _graph_cache.get(
+        lambda: create_agent(
+            model=get_llm("main"),
+            tools=[search_tool, get_clause_tool, rule_table_tool, calculator_tool],
+            system_prompt=ELIGIBILITY_PROMPT,
+            name=AGENT_NAME,
+        )
+    )
 
 
 def _content_text(content: Any) -> str:
@@ -131,12 +140,13 @@ def eligibility_node(state: SupervisorState) -> dict:
 
     ds = DocStore()
     try:
-        with blackboard_context(
-            ds,
-            user_scope=state.get("user_scope"),
-            user_level=state.get("user_level"),
-        ):
-            result = _graph.invoke({"messages": messages})
+        with user_llm_context(state.get("user_id")):
+            with blackboard_context(
+                ds,
+                user_scope=state.get("user_scope"),
+                user_level=state.get("user_level"),
+            ):
+                result = _get_graph().invoke({"messages": messages})
         result_messages = list(result.get("messages") or messages)
         ai = _last_ai_message(result_messages)
         conclusion = _content_text(ai.content).strip() if ai is not None else ""

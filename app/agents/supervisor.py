@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.core.logger import get_logger
 from app.graph.state import SupervisorState
 from app.llm.client import get_structured_llm
+from app.llm.credentials import user_llm_context
 from app.llm.prompts.supervisor import SUPERVISOR_PROMPT
 from app.store.docstore import DocStore
 
@@ -422,14 +423,16 @@ def supervisor_node(state: SupervisorState) -> Command:
             reason=f"非制度问题（{out_of_scope_kind}），不检索知识库",
         )
     else:
-        plan = decide_plan(
-            question,
-            user_scope=user_scope,
-            history_summary=history_summary,
-            evidence_summary=evidence_summary,
-            dispatch_round=dispatch_round,
-            review=review,
-        )
+        # 调度模型按当前用户配置的 Key 调用；未配置时 decide_plan 内部降级。
+        with user_llm_context(state.get("user_id")):
+            plan = decide_plan(
+                question,
+                user_scope=user_scope,
+                history_summary=history_summary,
+                evidence_summary=evidence_summary,
+                dispatch_round=dispatch_round,
+                review=review,
+            )
 
         # ---------------- 硬上限：达到最大派发轮次后强制收口 ----------------
         if dispatch_round >= settings.max_dispatch_round and not plan.done:

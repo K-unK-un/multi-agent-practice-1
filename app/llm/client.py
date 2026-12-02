@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
 from app.core.config import settings
+from app.llm.credentials import current_api_key
 
 T = TypeVar("T")
 
@@ -26,14 +27,18 @@ _TIERS = {
 }
 
 
-@lru_cache(maxsize=4)
 def get_llm(tier: str = "main") -> ChatOpenAI:
+    """按当前请求用户（contextvar）的 Key 构造模型实例。
+
+    不做全局缓存：不同用户的 Key 不同；专家 Agent 图由 agents/graph_cache.py
+    按 Key 指纹缓存，避免每个请求重复构建图。
+    """
     if tier not in _TIERS:
         tier = "main"
     model_attr, temp_attr = _TIERS[tier]
     temperature = temp_attr if isinstance(temp_attr, float) else getattr(settings, temp_attr)
     return ChatOpenAI(
-        api_key=settings.deepseek_api_key,
+        api_key=current_api_key(),
         base_url=settings.deepseek_base_url,
         model=getattr(settings, model_attr),
         temperature=temperature,

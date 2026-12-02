@@ -11,6 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import settings
 from app.core.logger import get_logger
+from app.core.request_context import bind_context
 
 logger = get_logger("core.security")
 
@@ -102,6 +103,7 @@ async def require_auth(
       管理员修改等级后**无需重新登录**立即生效（token 只证明身份，权限以库为准）。
     """
     if not settings.auth_enabled:
+        bind_context(user_id=None, username="anonymous")
         return dict(ANONYMOUS_USER)
 
     if credentials is None or (credentials.scheme or "").lower() != "bearer":
@@ -136,6 +138,7 @@ async def require_auth(
     if not user.get("is_active", True):
         raise _unauthorized("账号已被禁用")
 
+    bind_context(user_id=user.get("id"), username=str(user.get("username") or ""))
     return {
         "id": user.get("id"),
         "username": user.get("username"),

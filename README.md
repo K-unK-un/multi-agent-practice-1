@@ -17,6 +17,9 @@
 - **前端文档入库**：管理员可在页面直接上传 PDF / DOCX / MD / TXT，自动解析、切分并写入 MySQL + Chroma + BM25；每次入库写入台账（doc_id / 来源文件 / 操作人 / 时间 / 动作），并用文件 checksum + 正文指纹识别重复与内容变更；面板实时显示任务、文档列表与入库记录（4 级用户只读可见）
 - **轻量交互**：寒暄 / 感谢 / 告别等纯闲聊直接短回复；天气、时间、新闻、娱乐、编程、数学等非制度问题也直接说明能力边界，不触发检索；只有包含制度关键词或需要制度依据的问题才走检索。最终答案默认控制在 150~500 字，专家中间稿不再流式显示
 - **文档分级**：入库文档默认 Lv.4；管理员可在「文档入库」列表里把文档调整为 Lv.1~4。检索按「用户等级 >= 文档等级」过滤，Lv.4 文档只有管理员 / Lv.4 用户能检索到
+- **引用可展开 · 原文可跳转**：答案下方直接列出引用条款，展开即可查看条款原文；「查看完整文档」在阅读弹窗中打开整份制度并自动定位到被引用条款，「打开原始文件」可打开上传的 PDF / DOCX / MD / TXT 原件（PDF 自动翻到引用页）。文档读取接口同样执行「文档等级 <= 用户等级」硬校验，低等级用户无法通过链接越级查看
+- **用户级模型 Key**：不再使用共享的 `DEEPSEEK_API_KEY` 环境变量。每个用户登录后在右上角「模型配置」填写自己的 DeepSeek API Key，服务端加密存储、接口只回显掩码、按用户隔离；建库规则抽取使用操作人自己的 Key
+- **日志与异常监控**：每个请求带 `X-Request-ID`，访问日志/异常 traceback 写入 `logs/app.log` 与 `logs/error.log`（敏感字段自动脱敏）；管理员可在「运行日志」面板中自动刷新、按级别/request_id 过滤，快速定位一次问答的完整链路
 - **产品技能**：`skills/<name>/SKILL.md` 直接加载；管理员和 Lv.4 可查看技能列表，管理员可上传 / 软删除，Lv.4 只读；其他用户不可见。内置报销合规、版本变更影响、新员工制度速览 3 个技能
 
 ## 系统框架
@@ -123,8 +126,8 @@ cp .env.example .env
 
 | 变量 | 说明 |
 | --- | --- |
-| `DEEPSEEK_API_KEY` | DeepSeek 平台申请的 key |
 | `LLM_MODEL_MAIN` / `LLM_MODEL_EXPERT` | 按账号实际开放的模型名填写 |
+| `SECRETS_KEY` | 可选：加密用户 DeepSeek Key 的主密钥；留空则从 `JWT_SECRET` 派生 |
 | `REDIS_URL` | Redis 连接地址 |
 | `MYSQL_PASSWORD` / `MYSQL_ROOT_PASSWORD` | 与 docker-compose 中一致 |
 | `HF_HOME` | 本机 HuggingFace 缓存目录 |
@@ -137,7 +140,9 @@ cp .env.example .env
 python scripts/init_db.py
 ```
 
-本次文档分级功能会为 `documents` 表补充 `level` 列（默认 4），旧文档迁移后均为 Lv.4；由管理员在页面上按需下调。
+本次文档分级功能会为 `documents` 表补充 `level` 列（默认 4），旧文档迁移后均为 Lv.4；由管理员在页面上按需下调。`user_llm_configs` 表会在同一命令中自动创建，用于按用户保存加密后的 DeepSeek API Key。
+
+**首次使用**：注册或登录后，点击右上角「模型配置」，填写**自己的 DeepSeek API Key**（服务端加密保存，仅用于该用户自己的问答请求）。未配置时问答接口会返回明确提示；用户之间 Key 互相隔离，页面只显示掩码。Docker 首灌、评测机等无头场景可用 `python scripts/set_llm_key.py --username admin` 交互式设置。按用户配置依赖登录态，请保持 `AUTH_ENABLED=true`；匿名模式无法区分用户。生产环境请通过 HTTPS 部署，避免 Key 在传输过程中泄露。
 
 ### 5. 构建知识库
 
@@ -146,6 +151,8 @@ python scripts/init_db.py
 ```bash
 python scripts/ingest_all.py --rebuild
 ```
+
+CLI 建库默认使用 `admin` 用户在页面「模型配置」中保存的 Key 做规则表抽取；也可以 `--username <用户>` 指定其他用户。若暂时没有 Key，可加 `--no-rules` 只建检索索引，后续在页面「重建索引」补全规则。
 
 也可以登录管理员账号，在页面右上角「文档入库」中直接上传文档：上传即进入后台自动处理，面板会轮询任务状态并在完成后刷新文档列表。Lv.4 用户可查看文档列表与入库记录，但只有管理员能上传与重建索引。每次入库都会记录 `doc_id`、来源文件、操作人、时间、动作（新建 / 覆盖 / 重复入库 / 版本升级 / 历史版本 / 失败）和警告信息，可在「入库记录」页查看。
 
@@ -179,7 +186,17 @@ curl http://localhost:8000/health
 
 健康检查覆盖五项依赖：MySQL、Redis、Chroma、Ollama embedding、BM25 索引文件。任一项不可用时问答链路会在检索阶段降级，须全部正常后再进行功能验证。
 
-### 8. 产品技能（可选）
+### 8. 日志与异常监控
+
+- **全部日志**：`logs/app.log`（按 `LOG_ROTATION_MB` 轮转，保留 3 份）
+- **错误日志**：`logs/error.log`（仅 ERROR 及以上，含 traceback）
+- 每个 HTTP 响应带 `X-Request-ID`，聊天 `done` / `error` 事件也带 `request_id`
+- 管理员登录后点「运行日志」：只读查看、自动刷新、按级别/关键字过滤；把 `request_id` 粘到关键字框即可定位一次请求的完整链路
+- 命令行查看：`tail -f logs/app.log` 或 `tail -f logs/error.log`
+- 日志行包含 `[req=... user=... session=...]`；API Key、Authorization、密码在写入前统一脱敏
+- uvicorn 的启动/错误日志会并入同一批文件；uvicorn 默认访问日志已关闭，由请求中间件统一记录访问与耗时
+
+### 9. 产品技能（可选）
 
 技能通过 `skills/<name>/SKILL.md` 文件定义（YAML frontmatter + Markdown 指令），后端启动时自动加载。
 
@@ -192,7 +209,7 @@ curl http://localhost:8000/health
 - Lv.1~3 用户看不到入口，API 返回 403。
 - 格式与允许的工具见 `skills/README.md`；技能文件必须是 UTF-8，`name` 全局唯一。
 
-### 9. 性能调优（可选）
+### 10. 性能调优（可选）
 
 - **精排上 GPU**：安装 CUDA 版 PyTorch 后设置 `RERANKER_DEVICE=cuda`、`RERANKER_FP16=true`、`RERANKER_BATCH_SIZE=16`。CUDA 不可用时 `reranker.py` 会自动回退 CPU，不会导致精排崩溃。
 - **启动预热**：`WARMUP_MODELS=true`（默认），服务启动后后台加载 embedding 与 reranker，首个问答不再承担模型加载时间。

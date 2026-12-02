@@ -3,8 +3,9 @@
 用法：
     python scripts/init_db.py
 
-会创建缺失的表（含 ingest_records 入库台账），并为已有表补齐新增列
-（documents.source_name / documents.content_fingerprint 等），不会删除数据。
+会创建缺失的表（含 ingest_records 入库台账、user_llm_configs 用户模型 Key），
+并为已有表补齐新增列（documents.source_name / documents.content_fingerprint 等），
+不会删除数据。
 """
 from __future__ import annotations
 

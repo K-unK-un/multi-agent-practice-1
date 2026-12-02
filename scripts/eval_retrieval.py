@@ -37,7 +37,8 @@ article_ids 为空表示该题尚未回填金标，记为 skipped 且不参与�
 依赖
 ----
 app.graph.retrieval_graph.invoke_retrieval（其他开发者并行实现，本脚本只按签名调用）。
-需要已运行 scripts/ingest_all.py 建库，且 Chroma / MySQL / Ollama 服务可用。
+需要评估用户（默认 admin）已在页面「模型配置」中填写 DeepSeek Key，已运行
+scripts/ingest_all.py 建库，且 Chroma / MySQL / Ollama 服务可用。
 """
 from __future__ import annotations
 
@@ -62,6 +63,12 @@ sys.stderr.reconfigure(encoding="utf-8")
 os.chdir(PROJECT_ROOT)
 
 from app.core.config import settings  # noqa: E402
+from app.llm.credentials import (  # noqa: E402
+    LLMKeyNotConfigured,
+    ensure_user_llm_configured,
+    user_llm_context,
+)
+from app.store.mysql import get_mysql  # noqa: E402
 
 FAMILY_ORDER = ["fact", "cross", "eligibility", "compare", "refuse"]
 RECALL_KS = (5, 10)
@@ -73,6 +80,28 @@ RECALL_KS = (5, 10)
 def _resolve(path_value: str | os.PathLike[str]) -> Path:
     path = Path(path_value)
     return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def _resolve_eval_user(username: str) -> int:
+    """检索子图 rewrite/grade 需要 LLM，要求评估用户已配置 Key。"""
+    try:
+        user = get_mysql().get_user(str(username or "").strip())
+    except Exception as exc:
+        print(f"错误：读取用户失败：{exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if not user:
+        print(f"错误：用户不存在：{username}", file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        ensure_user_llm_configured(user.get("id"))
+    except LLMKeyNotConfigured as exc:
+        print(f"错误：用户「{username}」尚未配置 DeepSeek Key：{exc}", file=sys.stderr)
+        print(
+            "请先登录页面，在右上角「模型配置」中填写该用户的 API Key，再运行本脚本。",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    return int(user["id"])
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -303,6 +332,7 @@ def evaluate_one(
     question: dict[str, Any],
     gold_ids: list[tuple[str, str]],
     invoke_retrieval: Callable[..., dict[str, Any]],
+    user_id: int,
 ) -> dict[str, Any]:
     family = str(question.get("family", ""))
     expected_agent = str(question.get("expected_agent", "")).lower()
@@ -312,21 +342,23 @@ def evaluate_one(
 
     started = time.perf_counter()
     try:
-        raw_result = invoke_retrieval(
-            question["question"],
-            mode=mode,
-            user_scope=["employee"],
-            user_level=4,  # 评测按最高可见层级，避免文档分级影响召回
-            include_archived=include_archived,
-        )
+        # 检索子图的 rewrite/grade 需要 LLM，按评估用户注入 Key。
+        with user_llm_context(user_id):
+            raw_result = invoke_retrieval(
+                question["question"],
+                mode=mode,
+                user_scope=["employee"],
+                user_level=4,  # 评测按最高可见层级，避免文档分级影响召回
+                include_archived=include_archived,
+            )
     except Exception as exc:
         print(
             f"错误：检索调用失败（{question.get('id', '?')}）：{exc}",
             file=sys.stderr,
         )
         print(
-            "请确认已完成 scripts/ingest_all.py 建库，且 Chroma / MySQL / Ollama "
-            "服务已启动。",
+            "请确认该用户已在页面「模型配置」中填写 Key，已完成 "
+            "scripts/ingest_all.py 建库，且 Chroma / MySQL / Ollama 服务已启动。",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -349,8 +381,8 @@ def evaluate_one(
             file=sys.stderr,
         )
         print(
-            "请确认已完成 scripts/ingest_all.py 建库，且 Chroma / MySQL / Ollama "
-            "服务已启动。",
+            "请确认该用户已在页面「模型配置」中填写 Key，已完成 "
+            "scripts/ingest_all.py 建库，且 Chroma / MySQL / Ollama 服务已启动。",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -720,6 +752,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=settings.eval_report_dir,
         help=f"报告输出目录（默认 {settings.eval_report_dir}）",
     )
+    parser.add_argument(
+        "--username",
+        default="admin",
+        help="使用该用户已配置的 DeepSeek Key（默认 admin）",
+    )
     return parser
 
 
@@ -743,6 +780,7 @@ def main() -> int:
         )
         return 0
 
+    user_id = _resolve_eval_user(args.username)
     invoke_retrieval = _load_invoke_retrieval()
     if invoke_retrieval is None:
         return 1
@@ -766,7 +804,7 @@ def main() -> int:
             )
             continue
         print(f"[{index}/{len(prepared)}] {question.get('id', '?')} ...", flush=True)
-        results.append(evaluate_one(question, gold_ids, invoke_retrieval))
+        results.append(evaluate_one(question, gold_ids, invoke_retrieval, user_id))
 
     summary = summarize(results)
     by_family = summarize_by_family(results)

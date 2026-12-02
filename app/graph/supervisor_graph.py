@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import time
 import uuid
 from typing import Any, AsyncIterator
@@ -29,8 +30,10 @@ from app.agents.supervisor import clarify_node, supervisor_node
 from app.agents.synthesize import synthesize_node
 from app.core.config import settings
 from app.core.logger import get_logger
+from app.core.request_context import new_request_id, request_context
 from app.graph.state import SupervisorState
 from app.llm.client import get_llm
+from app.llm.credentials import user_llm_context
 from app.store.checkpointer import get_checkpointer
 from app.store.mysql import get_mysql
 
@@ -43,16 +46,37 @@ _graph: Any = None
 # 图构建
 # ---------------------------------------------------------------------------
 
+def _with_request_context(fn):
+    """把 state 中的追踪字段重新绑定到节点执行线程的 contextvar。
+
+    LangGraph 的同步节点可能运行在独立线程；仅靠请求入口设置的 contextvar
+    不一定能传进来，因此在节点入口显式绑定一次，节点内日志/工具/检索子图
+    都能带上同一个 request_id。
+    """
+
+    @functools.wraps(fn)
+    def wrapper(state: SupervisorState, *args, **kwargs):
+        with request_context(
+            request_id=str(state.get("request_id") or ""),
+            user_id=state.get("user_id"),
+            username="",
+            session_id=str(state.get("session_id") or ""),
+        ):
+            return fn(state, *args, **kwargs)
+
+    return wrapper
+
+
 def build_graph(checkpointer: Any = None):
     """组装并编译顶层图。checkpointer=None 时退化为无记忆的临时图（测试用）。"""
     builder = StateGraph(SupervisorState)
-    builder.add_node("supervisor", supervisor_node)
-    builder.add_node("policy_qa", policy_qa_node)
-    builder.add_node("compare", compare_node)
-    builder.add_node("eligibility", eligibility_node)
-    builder.add_node("synthesize", synthesize_node)
-    builder.add_node("critic", critic_node)
-    builder.add_node("clarify", clarify_node)
+    builder.add_node("supervisor", _with_request_context(supervisor_node))
+    builder.add_node("policy_qa", _with_request_context(policy_qa_node))
+    builder.add_node("compare", _with_request_context(compare_node))
+    builder.add_node("eligibility", _with_request_context(eligibility_node))
+    builder.add_node("synthesize", _with_request_context(synthesize_node))
+    builder.add_node("critic", _with_request_context(critic_node))
+    builder.add_node("clarify", _with_request_context(clarify_node))
 
     builder.add_edge(START, "supervisor")
     # 专家返回后控制权回到中枢（专家之间不直接通信）
@@ -89,10 +113,14 @@ def _initial_state(
     session_id: str,
     history_summary: str,
     user_level: int | None = None,
+    user_id: int | None = None,
+    request_id: str = "",
 ) -> dict:
     return {
         "question": question,
         "session_id": session_id,
+        "request_id": request_id,
+        "user_id": user_id,
         "user_scope": list(user_scope or ["employee"]),
         "user_level": int(user_level or 1),
         "history_summary": history_summary or "",
@@ -130,7 +158,9 @@ def _content_text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
-def _build_history_summary(session_id: str, current_question: str = "") -> str:
+def _build_history_summary(
+    session_id: str, current_question: str = "", user_id: int | None = None
+) -> str:
     """取最近 6 条会话消息拼摘要；超长用 light 模型压缩到 200 字，失败则截断。"""
     try:
         rows = get_mysql().list_messages(session_id) or []
@@ -156,11 +186,12 @@ def _build_history_summary(session_id: str, current_question: str = "") -> str:
         return text
 
     try:
-        ai = get_llm("light").invoke(
-            "请把以下多轮对话历史压缩为不超过 200 字的中文摘要，"
-            "只保留与后续追问相关的制度主题、已确认结论和未解决问题：\n\n"
-            f"{text[:4000]}"
-        )
+        with user_llm_context(user_id):
+            ai = get_llm("light").invoke(
+                "请把以下多轮对话历史压缩为不超过 200 字的中文摘要，"
+                "只保留与后续追问相关的制度主题、已确认结论和未解决问题：\n\n"
+                f"{text[:4000]}"
+            )
         summary = _content_text(getattr(ai, "content", "")).strip()
         if summary:
             return summary[:200]
@@ -179,12 +210,29 @@ def run_answer_once(
     session_id: str = "eval",
     history_summary: str = "",
     user_level: int | None = None,
+    user_id: int | None = None,
+    request_id: str = "",
 ) -> dict:
     """同步跑一次完整问答，返回最终状态中的关键字段。"""
     graph = get_graph()
+    request_id = request_id or new_request_id()
     if not history_summary:
-        history_summary = _build_history_summary(session_id, question)
-    inputs = _initial_state(question, user_scope, session_id, history_summary, user_level)
+        with request_context(
+            request_id=request_id,
+            user_id=user_id,
+            username="",
+            session_id=session_id,
+        ):
+            history_summary = _build_history_summary(session_id, question, user_id)
+    inputs = _initial_state(
+        question,
+        user_scope,
+        session_id,
+        history_summary,
+        user_level,
+        user_id,
+        request_id,
+    )
     config = {"configurable": {"thread_id": session_id}}
     final_state = graph.invoke(inputs, config=config)
     return {
@@ -315,6 +363,8 @@ async def stream_answer(
     user_scope: list[str] | None = None,
     session_id: str | None = None,
     user_level: int | None = None,
+    user_id: int | None = None,
+    request_id: str = "",
 ) -> AsyncIterator[dict]:
     """流式执行一次问答，按 SSE 事件协议逐个 yield。
 
@@ -323,19 +373,34 @@ async def stream_answer(
     专家 Agent 的中间 token 不再下发，答案只在 done.final_answer 中给出。
     """
     session_id = session_id or uuid.uuid4().hex
+    request_id = request_id or new_request_id()
     started = time.perf_counter()
     graph = get_graph()
     config = {"configurable": {"thread_id": session_id}}
 
-    try:
-        history_summary = await asyncio.to_thread(
-            _build_history_summary, session_id, question
-        )
-    except Exception as exc:  # 历史读取失败不影响本轮问答
-        logger.warning("历史摘要生成失败：%s", exc)
-        history_summary = ""
+    with request_context(
+        request_id=request_id,
+        user_id=user_id,
+        username="",
+        session_id=session_id,
+    ):
+        try:
+            history_summary = await asyncio.to_thread(
+                _build_history_summary, session_id, question, user_id
+            )
+        except Exception as exc:  # 历史读取失败不影响本轮问答
+            logger.warning("历史摘要生成失败：%s", exc)
+            history_summary = ""
 
-    inputs = _initial_state(question, user_scope, session_id, history_summary, user_level)
+    inputs = _initial_state(
+        question,
+        user_scope,
+        session_id,
+        history_summary,
+        user_level,
+        user_id,
+        request_id,
+    )
     emitted = False
     observed: dict = {}
 

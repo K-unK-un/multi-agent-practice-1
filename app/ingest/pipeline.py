@@ -766,6 +766,7 @@ def rebuild_all(
     task_id: str | None = None,
     task_kind: str = "reindex",
     operator: dict | None = None,
+    with_rules: bool = True,
 ) -> dict:
     """遍历目录下所有受支持文档并全量重建索引。空目录返回提示。"""
     root = Path(data_dir)
@@ -783,5 +784,9 @@ def rebuild_all(
         return {"documents": 0, "warnings": ["目录为空"]}
 
     return run_ingest(
-        files, task_id=task_id, task_kind=task_kind, operator=operator
+        files,
+        task_id=task_id,
+        task_kind=task_kind,
+        operator=operator,
+        with_rules=with_rules,
     )

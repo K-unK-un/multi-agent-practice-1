@@ -45,6 +45,8 @@ class SupervisorState(TypedDict, total=False):
     # ---------------- 会话 ----------------
     question: str
     session_id: str
+    request_id: str  # 日志追踪 ID（非敏感，可进入 checkpoint）
+    user_id: int | None  # 提问用户 ID：用于按用户加载 DeepSeek Key（Key 本身不进入状态）
     user_scope: list[str]
     user_level: int  # 提问用户的信息层级 1~4（等级越高可见信息越多；RAG 分级接入点，当前透传）
     history_summary: str  # 历史压缩摘要，不给原始消息流

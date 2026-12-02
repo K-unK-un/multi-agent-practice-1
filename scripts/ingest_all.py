@@ -7,6 +7,7 @@
     python scripts/ingest_all.py --rebuild            # 危险：先清空 Chroma collection
     python scripts/ingest_all.py --no-rules           # 只建检索索引，不抽规则表
     python scripts/ingest_all.py --scope employee --scope manager
+    python scripts/ingest_all.py --username admin     # 用 admin 页面配置的 Key 抽规则（默认）
 """
 from __future__ import annotations
 
@@ -23,7 +24,13 @@ import argparse  # noqa: E402
 
 from app.core.logger import get_logger  # noqa: E402
 from app.ingest.pipeline import SUPPORTED_SUFFIXES, run_ingest  # noqa: E402
+from app.llm.credentials import (  # noqa: E402
+    LLMKeyNotConfigured,
+    ensure_user_llm_configured,
+    user_llm_context,
+)
 from app.store.chroma import get_chroma  # noqa: E402
+from app.store.mysql import get_mysql  # noqa: E402
 
 logger = get_logger("scripts.ingest_all")
 
@@ -70,6 +77,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="文档可见范围标签，可重复（默认 employee）",
     )
+    parser.add_argument(
+        "--username",
+        default="admin",
+        help="使用该用户已配置的 DeepSeek Key 做规则抽取（默认 admin）",
+    )
     return parser
 
 
@@ -90,8 +102,37 @@ def _print_summary(result: dict) -> None:
     print("=" * 56)
 
 
+def _resolve_operator(username: str) -> dict:
+    """加载执行建库的用户，用于规则抽取时取该用户的 DeepSeek Key。"""
+    user = get_mysql().get_user(str(username or "").strip())
+    if not user:
+        raise ValueError(f"用户不存在：{username}")
+    ensure_user_llm_configured(user.get("id"))
+    return {
+        "id": user.get("id"),
+        "username": user.get("username"),
+        "role": user.get("role"),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+
+    operator: dict | None = None
+    with_rules = not args.no_rules
+    if with_rules:
+        try:
+            operator = _resolve_operator(args.username)
+        except (LLMKeyNotConfigured, ValueError) as exc:
+            print(
+                f"错误：无法使用用户「{args.username}」的 DeepSeek Key 做规则抽取：{exc}",
+                file=sys.stderr,
+            )
+            print(
+                "请先登录页面在「模型配置」中填写 Key，或加 --no-rules 跳过规则抽取。",
+                file=sys.stderr,
+            )
+            return 1
 
     try:
         if args.rebuild:
@@ -107,11 +148,13 @@ def main(argv: list[str] | None = None) -> int:
             files = _scan_files(args.data_dir)
 
         if files:
-            result = run_ingest(
-                files,
-                scope=args.scope,
-                with_rules=not args.no_rules,
-            )
+            with user_llm_context(operator.get("id") if operator else None):
+                result = run_ingest(
+                    files,
+                    scope=args.scope,
+                    with_rules=with_rules,
+                    operator=operator,
+                )
         else:
             logger.warning("知识库目录为空或不存在: %s", args.data_dir)
             result = {"documents": 0, "warnings": ["目录为空"]}

@@ -30,7 +30,8 @@
 依赖
 ----
 app.agents.supervisor.decide_plan（其他开发者并行实现，本脚本只按签名调用）。
-需要可用的 DEEPSEEK_API_KEY；未配置或调用失败时打印中文提示并以 exit 1 退出。
+需要评估用户（默认 admin）已在页面「模型配置」中填写 DeepSeek Key；
+未配置或调用失败时打印中文提示并以 exit 1 退出。
 """
 from __future__ import annotations
 
@@ -52,6 +53,12 @@ sys.stderr.reconfigure(encoding="utf-8")
 os.chdir(PROJECT_ROOT)
 
 from app.core.config import settings  # noqa: E402
+from app.llm.credentials import (  # noqa: E402
+    LLMKeyNotConfigured,
+    ensure_user_llm_configured,
+    user_llm_context,
+)
+from app.store.mysql import get_mysql  # noqa: E402
 
 try:  # 其他开发者并行实现；缺失时给出可读提示，而不是裸 traceback
     from app.agents.supervisor import decide_plan  # noqa: E402
@@ -215,15 +222,26 @@ def _print_table(headers: list[str], rows: list[list[Any]]) -> None:
 # ---------------------------------------------------------------------------
 # 数据集与评估
 # ---------------------------------------------------------------------------
-def _ensure_api_key() -> None:
-    key = (settings.deepseek_api_key or "").strip()
-    if not key or key.lower().startswith("sk-your"):
-        print("错误：未检测到可用的 DEEPSEEK_API_KEY。", file=sys.stderr)
+def _resolve_eval_user(username: str) -> int:
+    """解析评估所用用户，并确认其已在页面配置 DeepSeek Key。"""
+    try:
+        user = get_mysql().get_user(str(username or "").strip())
+    except Exception as exc:
+        print(f"错误：读取用户失败：{exc}", file=sys.stderr)
+        raise SystemExit(1)
+    if not user:
+        print(f"错误：用户不存在：{username}", file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        ensure_user_llm_configured(user.get("id"))
+    except LLMKeyNotConfigured as exc:
+        print(f"错误：用户「{username}」尚未配置 DeepSeek Key：{exc}", file=sys.stderr)
         print(
-            "请先配置 DEEPSEEK_API_KEY（可复制 .env.example 为 .env 后填写），再运行本脚本。",
+            "请先登录页面，在右上角「模型配置」中填写该用户的 API Key，再运行本脚本。",
             file=sys.stderr,
         )
         raise SystemExit(1)
+    return int(user["id"])
 
 
 def load_dataset(path: Path, limit: int | None) -> list[dict[str, Any]]:
@@ -261,17 +279,18 @@ def load_dataset(path: Path, limit: int | None) -> list[dict[str, Any]]:
     return questions
 
 
-def evaluate_one(question: dict[str, Any]) -> dict[str, Any]:
+def evaluate_one(question: dict[str, Any], user_id: int) -> dict[str, Any]:
     """调用一次 decide_plan，返回单题判定与归一化后的调度结果。"""
     try:
-        raw_plan = decide_plan(question["question"], user_scope=["employee"])
+        with user_llm_context(user_id):
+            raw_plan = decide_plan(question["question"], user_scope=["employee"])
     except Exception as exc:  # LLM 调用失败或 key 无效
         print(
             f"错误：调用 decide_plan 失败（{question.get('id', '?')}）：{exc}",
             file=sys.stderr,
         )
         print(
-            "请先配置 DEEPSEEK_API_KEY（.env 中填写），并确认模型服务与网络可用。",
+            "请确认该用户已在页面「模型配置」中填写 Key，并确认模型服务与网络可用。",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -290,7 +309,7 @@ def evaluate_one(question: dict[str, Any]) -> dict[str, Any]:
             file=sys.stderr,
         )
         print(
-            "请先配置 DEEPSEEK_API_KEY（.env 中填写），并确认模型服务与网络可用。",
+            "请确认该用户已在页面「模型配置」中填写 Key，并确认模型服务与网络可用。",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -630,12 +649,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=settings.eval_report_dir,
         help=f"报告输出目录（默认 {settings.eval_report_dir}）",
     )
+    parser.add_argument(
+        "--username",
+        default="admin",
+        help="使用该用户已配置的 DeepSeek Key（默认 admin）",
+    )
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
-    _ensure_api_key()
+    user_id = _resolve_eval_user(args.username)
 
     dataset_path = _resolve(args.dataset)
     report_dir = _resolve(args.report_dir)
@@ -645,7 +669,7 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     for index, question in enumerate(questions, 1):
         print(f"[{index}/{len(questions)}] {question.get('id', '?')} ...", flush=True)
-        results.append(evaluate_one(question))
+        results.append(evaluate_one(question, user_id))
 
     summary = summarize(results)
     by_family = summarize_by_family(results)

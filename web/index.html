@@ -58,6 +58,8 @@
                     <button type="button" class="admin-btn hidden" id="skillsBtn">技能中心</button>
                     <button type="button" class="admin-btn hidden" id="kbBtn">文档入库</button>
                     <button type="button" class="admin-btn hidden" id="adminBtn">用户管理</button>
+                    <button type="button" class="admin-btn hidden" id="logsBtn">运行日志</button>
+                    <button type="button" class="admin-btn hidden" id="llmBtn">模型配置</button>
                     <span class="level-badge" id="levelBadge" title="信息层级">Lv.1</span>
                     <span class="user-name" id="userName">未登录</span>
                     <button type="button" class="logout-btn" id="logoutBtn" title="退出登录">退出</button>
@@ -74,6 +76,7 @@
                     <button type="button" class="suggestion" data-q="年假可以跨年休吗？">年假可以跨年休吗？</button>
                     <button type="button" class="suggestion" data-q="2025 版差旅标准和 2022 版有何不同？">2025 版差旅标准和 2022 版有何不同？</button>
                 </div>
+                <p class="model-hint hidden" id="modelHint">首次使用请先点击右上角「模型配置」，填写你自己的 DeepSeek API Key。</p>
             </section>
         </div>
 
@@ -97,7 +100,7 @@
                     <span class="send-label">发送</span>
                 </button>
             </div>
-            <p class="composer-hint">Enter 发送 · Shift + Enter 换行 · 答案中的【E1】可点击查看条款</p>
+            <p class="composer-hint">Enter 发送 · Shift + Enter 换行 · 答案下方可展开引用原文，并跳转对应完整文档</p>
         </footer>
     </main>
 
@@ -183,9 +186,101 @@
         <button type="button" class="modal-close" id="modalClose" aria-label="关闭">×</button>
         <h3 id="modalTitle">条款详情</h3>
         <p class="modal-meta" id="modalMeta"></p>
+        <div class="modal-actions hidden" id="modalActions"></div>
         <div class="modal-body" id="modalBody"></div>
     </div>
 </div>
+
+<!-- 完整文档阅读：从引用跳转，定位到对应条款 -->
+<div class="modal-overlay hidden" id="docOverlay">
+    <div class="modal doc-modal" role="dialog" aria-modal="true" aria-labelledby="docTitle">
+        <button type="button" class="modal-close" id="docClose" aria-label="关闭">×</button>
+        <h3 id="docTitle">完整文档</h3>
+        <p class="modal-meta" id="docMeta"></p>
+        <div class="doc-actions" id="docActions"></div>
+        <p class="doc-notice hidden" id="docNotice"></p>
+        <div class="doc-body" id="docBody">
+            <p class="doc-loading">加载中…</p>
+        </div>
+    </div>
+</div>
+
+<!-- 用户级模型配置：每个登录用户填写自己的 DeepSeek API Key -->
+<div class="modal-overlay hidden" id="llmOverlay">
+    <div class="modal llm-modal" role="dialog" aria-modal="true" aria-labelledby="llmTitle">
+        <button type="button" class="modal-close" id="llmClose" aria-label="关闭">×</button>
+        <h3 id="llmTitle">模型配置</h3>
+        <p class="modal-meta" id="llmMeta">只影响你自己的问答请求</p>
+
+        <div class="llm-status" id="llmStatus">加载中…</div>
+
+        <label class="llm-field">
+            <span>DeepSeek API Key</span>
+            <input type="password" id="llmKeyInput" maxlength="256" autocomplete="off"
+                   placeholder="sk-...（输入新 Key 会覆盖已保存的 Key）">
+        </label>
+        <p class="llm-hint" id="llmHint">
+            Key 只提交到本服务并加密保存，接口只返回掩码；不会写入浏览器存储，也不会被其他用户使用。
+        </p>
+
+        <div class="admin-error hidden" id="llmError"></div>
+
+        <div class="llm-actions">
+            <button type="button" class="cite-action primary" id="llmSave">保存</button>
+            <button type="button" class="cite-action" id="llmTest">测试连接</button>
+            <button type="button" class="cite-action llm-clear" id="llmClear">清除已保存 Key</button>
+        </div>
+    </div>
+</div>
+
+<!-- 管理员：运行日志（只读） -->
+<div class="modal-overlay hidden" id="logsOverlay">
+    <div class="modal logs-modal" role="dialog" aria-modal="true" aria-labelledby="logsTitle">
+        <button type="button" class="modal-close" id="logsClose" aria-label="关闭">×</button>
+        <div class="logs-head">
+            <div>
+                <h3 id="logsTitle">运行日志</h3>
+                <p class="admin-sub">只读查看后端日志；用 request_id 可定位一次请求的完整链路。</p>
+            </div>
+            <span class="logs-state" id="logsState">未加载</span>
+        </div>
+
+        <div class="logs-toolbar">
+            <div class="logs-tabs" role="tablist" aria-label="日志文件">
+                <button type="button" class="logs-tab active" data-log-file="app"
+                        role="tab" aria-selected="true">全部日志</button>
+                <button type="button" class="logs-tab" data-log-file="error"
+                        role="tab" aria-selected="false">错误日志</button>
+            </div>
+            <select id="logsLevel" class="logs-select" title="级别">
+                <option value="ALL">全部级别</option>
+                <option value="INFO">INFO</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+            </select>
+            <input type="text" id="logsKeyword" class="logs-keyword" maxlength="200"
+                   placeholder="request_id / 关键字">
+            <select id="logsLines" class="logs-select" title="行数">
+                <option value="100">100 行</option>
+                <option value="200" selected>200 行</option>
+                <option value="500">500 行</option>
+                <option value="1000">1000 行</option>
+            </select>
+            <label class="logs-auto">
+                <input type="checkbox" id="logsAuto" checked>
+                <span>自动刷新</span>
+            </label>
+            <button type="button" class="admin-refresh" id="logsRefresh">刷新</button>
+        </div>
+
+        <p class="logs-meta" id="logsMeta"></p>
+        <div class="logs-body" id="logsBody">
+            <p class="logs-empty">点击「刷新」加载日志</p>
+        </div>
+    </div>
+</div>
+
+<div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
 <!-- 管理员：用户管理 -->
 <div class="modal-overlay hidden" id="adminOverlay">

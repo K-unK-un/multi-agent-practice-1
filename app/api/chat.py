@@ -13,8 +13,14 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.core.logger import get_logger
 from app.core.metrics import metrics
+from app.core.request_context import (
+    bind_context,
+    current_request_id,
+    new_request_id,
+)
 from app.core.security import require_auth
 from app.graph.supervisor_graph import run_answer_once, stream_answer
+from app.llm.credentials import LLMKeyNotConfigured, ensure_user_llm_configured
 from app.store.mysql import get_mysql
 
 logger = get_logger("api.chat")
@@ -145,15 +151,33 @@ async def chat_stream(
     current_user: dict[str, Any] = Depends(require_auth),
 ) -> StreamingResponse:
     """SSE 流式问答：事件与 LangGraph 图事件一一对应。"""
-    session_id = body.session_id or await asyncio.to_thread(
-        _new_session_id, body.user_scope
-    )
     question = body.question
     user_scope = body.user_scope
     user_level = int(current_user.get("level") or 1)
     user_id = _as_int(current_user.get("id"))
+    username = str(current_user.get("username") or "")
+    request_id = current_request_id() or new_request_id()
+
+    # 每个用户必须先在页面配置自己的 DeepSeek Key；未配置时在建立 SSE 之前
+    # 返回明确的 400，避免前端收到一串降级/模板答案，也避免白建会话行。
+    try:
+        await asyncio.to_thread(ensure_user_llm_configured, user_id)
+    except LLMKeyNotConfigured as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        )
+
+    session_id = body.session_id or await asyncio.to_thread(
+        _new_session_id, body.user_scope
+    )
 
     async def event_generator():
+        bind_context(
+            request_id=request_id,
+            user_id=user_id,
+            username=username,
+            session_id=session_id,
+        )
         started = time.perf_counter()
         metrics.record_sse_session()
 
@@ -171,11 +195,15 @@ async def chat_stream(
                 user_scope=user_scope,
                 session_id=session_id,
                 user_level=user_level,
+                user_id=user_id,
+                request_id=request_id,
             ):
                 event_name = str(item.get("event") or "message")
                 data = item.get("data")
                 if not isinstance(data, dict):
                     data = {"value": data}
+                if event_name in ("done", "error"):
+                    data.setdefault("request_id", request_id)
 
                 if event_name == "token":
                     text = data.get("text")
@@ -202,7 +230,11 @@ async def chat_stream(
             metrics.record_error()
             logger.exception("SSE 流式问答失败 session_id=%s", session_id)
             payload = json.dumps(
-                {"message": str(exc), "type": type(exc).__name__},
+                {
+                    "message": str(exc),
+                    "type": type(exc).__name__,
+                    "request_id": request_id,
+                },
                 ensure_ascii=False,
                 default=str,
             )
@@ -250,6 +282,13 @@ def chat_once(
     current_user: dict[str, Any] = Depends(require_auth),
 ) -> dict[str, Any]:
     """非流式问答（评测 / 调试）：同步执行，阻塞在 FastAPI 线程池中。"""
+    user_id = _as_int(current_user.get("id"))
+    request_id = current_request_id() or new_request_id()
+    try:
+        ensure_user_llm_configured(user_id)
+    except LLMKeyNotConfigured as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
     session_id = body.session_id or _new_session_id(body.user_scope)
     started = time.perf_counter()
     try:
@@ -258,6 +297,8 @@ def chat_once(
             user_scope=body.user_scope,
             session_id=session_id,
             user_level=int(current_user.get("level") or 1),
+            user_id=user_id,
+            request_id=request_id,
         )
     except Exception as exc:
         metrics.record_error()
@@ -273,6 +314,7 @@ def chat_once(
 
     payload = dict(result)
     payload["session_id"] = session_id
+    payload["request_id"] = request_id
     latency_ms = _as_int(payload.get("latency_ms"), elapsed_ms)
     payload["latency_ms"] = latency_ms
 

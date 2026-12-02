@@ -133,6 +133,24 @@ class User(Base):
     last_login_at = Column(DateTime)
 
 
+class UserLLMConfig(Base):
+    """用户级模型凭据：每个用户配置自己的 DeepSeek API Key。
+
+    密钥以密文存储（见 app/core/crypto.py），接口只返回掩码；用户之间彼此隔离，
+    查询时按当前登录用户加载，不进入 LangGraph 状态或 checkpoint。
+    """
+
+    __tablename__ = "user_llm_configs"
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    api_key_enc = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=func.now())
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+
 class IngestRecord(Base):
     """入库台账：每次上传 / 重建中的每份文档一条，记录 doc_id、来源、操作人、时间与动作。
 
